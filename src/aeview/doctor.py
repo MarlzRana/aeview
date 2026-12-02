@@ -104,8 +104,8 @@ def _check_harness(harness: str, binary_override: str | None) -> Check:
     except AdapterError as exc:
         return Check(name, "fail", str(exc))
     # Each adapter owns its check: claude/codex/copilot verify their SDK-resolved (possibly
-    # bundled) binary; pi is PATH-gated (`pi` + `srt`). The overrideHarnessBinaries override is
-    # already baked into the constructed adapter.
+    # bundled) binary; antigravity (`agy`) and pi (`pi` + `srt`) are PATH-gated. The
+    # overrideHarnessBinaries override is already baked into the constructed adapter.
     pf = adapter.preflight()
     return Check(name, pf.status, pf.detail)
 

@@ -3,8 +3,8 @@
 `schema_support` declares the capability so the orchestrator never branches on harness
 names:
 - "constrained": the harness enforces the schema during decoding (codex --output-schema)
-- "validated":   the harness validates-and-reprompts against the schema (claude --json-schema)
-- "prompt":      the schema is embedded in the prompt only (copilot); aeview must parse it out
+- "validated":   validates-and-reprompts against the schema (claude/antigravity --json-schema)
+- "prompt":      the schema is embedded in the prompt only (copilot/pi); aeview must parse it out
 
 aeview post-validates every output regardless, so a drifting harness fails loudly.
 """
@@ -183,12 +183,14 @@ def default_preflight(adapter: Adapter) -> Preflight:
 
 def _adapter_classes() -> dict[str, Callable[[str | None], Adapter]]:
     # Lazy import keeps the adapter registry flat and avoids import cycles.
+    from .antigravity import AntigravityAdapter
     from .claude_code import ClaudeCodeAdapter
     from .codex import CodexAdapter
     from .copilot import CopilotAdapter
     from .pi import PiAdapter
 
     return {
+        "antigravity": AntigravityAdapter,
         "claude-code": ClaudeCodeAdapter,
         "codex": CodexAdapter,
         "copilot": CopilotAdapter,

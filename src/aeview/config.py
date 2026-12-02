@@ -109,10 +109,11 @@ class Settings(BaseModel):
     # keeps hitting transient errors can still span a few invocations, each bounded by this.
     # Generous by default — model reviews of a large diff are slow.
     review_timeout_seconds: int = Field(default=1200, ge=1)
-    # Per-harness binary path override, keyed by harness name (claude-code/codex/copilot/pi).
-    # SDK harnesses resolve a bundled binary by default; an entry here points them at a specific
-    # executable instead (claude `cli_path`, codex/copilot argv[0]). `pi` is PATH-gated (no bundle);
-    # an entry here is that argv[0]. Absent/empty → SDK default / `which("pi")`.
+    # Per-harness binary path override, keyed by harness name
+    # (antigravity/claude-code/codex/copilot/pi). SDK harnesses resolve a bundled binary by
+    # default; an entry here points them at a specific executable instead (claude `cli_path`,
+    # codex/copilot argv[0]). `antigravity` and `pi` are PATH-gated (no bundle); an entry here is
+    # their argv[0]. Absent/empty → SDK default / `which("agy" | "pi")`.
     override_harness_binaries: dict[str, str] = Field(default_factory=dict)
     # Per-harness knobs that don't belong on the shared Settings surface. Only `pi` is populated
     # this increment; claude/codex/copilot migrate here later.
