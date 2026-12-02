@@ -324,6 +324,7 @@ def test_get_adapter_forwards_binary_override():
     # cli_path, codex/copilot/pi as their binary (argv[0]).
     from aeview.harness import get_adapter
 
+    assert get_adapter("antigravity", "/x/agy").binary == "/x/agy"
     assert get_adapter("claude-code", "/x/claude")._cli_path == "/x/claude"
     assert get_adapter("codex", "/x/codex").binary == "/x/codex"
     assert get_adapter("copilot", "/x/copilot").binary == "/x/copilot"

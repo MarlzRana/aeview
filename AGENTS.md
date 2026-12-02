@@ -6,8 +6,8 @@ behavior, the code and README win.
 ## What aeview is
 
 A **bring-your-own-harness, multi-agent code-review CLI**. It runs the *same* change past several
-**reviewers** — each a prompt checked into the repo — across several agent **harnesses** (Claude
-Code, Codex, Copilot, pi) in parallel, then merges one deduplicated verdict (`report.json` + an exit
+**reviewers** — each a prompt checked into the repo — across several agent **harnesses**
+(Antigravity, Claude Code, Codex, Copilot, pi) in parallel, then merges one deduplicated verdict (`report.json` + an exit
 code: `0` approve / `1` needs-attention / `2` error).
 
 The bet: a *reviewer* is a versioned, diffable artifact (a prompt + the harnesses it runs on), the
@@ -22,7 +22,7 @@ Python ≥3.14 CLI, packaged with `uv`, published to PyPI (early/alpha: `0.0.x`)
 
 - **reviewer** — a prompt (`.aeview/reviewers/<name>/REVIEWER.md`, YAML frontmatter + body) plus the
   set of harness instances to run it on. Dir name must equal frontmatter `name`.
-- **harness** — a runtime: `claude-code`, `codex`, `copilot`, `pi`. **harness instance** = `{harness,
+- **harness** — a runtime: `antigravity`, `claude-code`, `codex`, `copilot`, `pi`. **harness instance** = `{harness,
   model, thinking?}`.
 - **review** — one reviewer × one harness instance: the atomic unit of work. Id `<reviewer>__<harness>-<model>`.
 - **roster** — the full cross-product of requested reviewers × their harness instances. Frozen in `run.json`.
@@ -75,7 +75,7 @@ reads the manifest (liveness-adjusted) and renders progress; `--wait` polls to t
 | `doctor.py` | `aeview doctor` preflight (reviewers, harness SDK/binary/auth, `gh`). |
 | `process.py` | Subprocess helpers (`run_sync`/`run_async`, `TIMED_OUT=124`). |
 | `harness/base.py` | The `Adapter` Protocol, `AdapterError(transient)`, `SchemaSupport`, `get_adapter` registry. |
-| `harness/{claude_code,codex,copilot,pi}.py` | The four adapters (see Harnesses). |
+| `harness/{antigravity,claude_code,codex,copilot,pi}.py` | The five adapters (see Harnesses). |
 | `harness/prompt_schema.py` | Shared prompt-embed + JSON extract for `schema_support="prompt"` adapters. |
 | `harness/eventlog.py` | Best-effort live JSONL event log per invocation (never raises). |
 
@@ -111,6 +111,7 @@ that's the *user-facing* `settings.json` surface. Every `schema.py` model is sna
 
 | harness | SDK | schemaSupport | read-only enforcement |
 |---|---|---|---|
+| `antigravity` | `agy` CLI (PATH, not bundled) | `validated` (`--json-schema` validate-and-reprompt) | session-only `--settings` (`toolPermission=request-review`, `allowNonWorkspaceAccess=true`, `permissions.deny` blocking `write_file`/`command`/`read_url`/`execute_url`/`mcp`/`unsandboxed`) |
 | `claude-code` | `claude-agent-sdk` | `validated` (validate-and-reprompt) | OS sandbox (`denyWrite:["/"]`) + `permission_mode=dontAsk` + disallow Edit/Write |
 | `codex` | `openai-codex` | `constrained` (decoding, strict schema) | native `Sandbox.read_only` + `ApprovalMode.deny_all` |
 | `copilot` | `github-copilot-sdk` | `prompt` (schema embedded, re-prompt once) | deny-by-default permission handler (approve `read` only) |
@@ -118,10 +119,11 @@ that's the *user-facing* `settings.json` surface. Every `schema.py` model is sna
 
 Claude/Codex/Copilot run a **pinned binary** (insulated from the user's own CLI upgrades; override
 via `overrideHarnessBinaries`); Copilot's SDK (≥1.0.29) downloads its pinned runtime into a per-version
-cache on first use instead of bundling it. `pi` is PATH-gated (`pi` + `srt`); `overrideHarnessBinaries.pi` is
-its argv[0]. Every adapter normalizes *all* exceptions to `AdapterError` and tears down cleanly in
-`finally` (codex/copilot each run on an **isolated daemon thread + own event loop** to avoid pool
-starvation; copilot also `delete_session`s to avoid on-disk session leaks). Adding a harness = one
+cache on first use instead of bundling it. `antigravity` (`agy`) and `pi` (`pi` + `srt`) are PATH-gated;
+`overrideHarnessBinaries.antigravity` / `overrideHarnessBinaries.pi` are their argv[0]. Every adapter
+normalizes *all* exceptions to `AdapterError` and tears down cleanly in `finally` (codex/copilot each
+run on an **isolated daemon thread + own event loop** to avoid pool starvation; copilot `delete_session`s
+and antigravity runs `agy conversations clean` to avoid on-disk session leaks). Adding a harness = one
 new adapter implementing the `base.py` Protocol; nothing else changes.
 
 ## Tech stack, tooling & commands
