@@ -525,13 +525,131 @@ async def test_cleanup_ignores_invalid_ids_and_never_raises(monkeypatch):
         raise OSError("clean failed")
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", boom_exec)
-    await _cleanup_conversation("/bin/agy", "")
-    await _cleanup_conversation("/bin/agy", "--all")
+    for bad in ("", "--all", "../other", "a/b", "a..b", "*", "conv id", ".hidden"):
+        await _cleanup_conversation("/bin/agy", bad)
     assert called is False
 
     # Valid id invokes clean; failures are suppressed.
     await _cleanup_conversation("/bin/agy", "conv-123")
     assert called is True
+
+
+async def test_non_lifecycle_event_conversation_id_is_ignored(spawn, tmp_path):
+    calls, queue = spawn
+    stream = _jsonl(
+        _init_event("real-conv-id"),
+        {"event": "step_update", "conversation_id": "../evil", "step_update": {}},
+        {"event": "custom", "conversation_id": "other-id"},
+        _result_event(conv_id="real-conv-id"),
+    )
+    queue.append(_FakeProc(stream))
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "real-conv-id"]
+
+
+async def test_malformed_usage_fields_default_to_zero(spawn, tmp_path):
+    _, queue = spawn
+    queue.append(
+        _ok_proc(
+            usage={
+                "input_tokens": "not-a-number",
+                "output_tokens": {"nested": 5},
+            }
+        )
+    )
+    out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert out.review.verdict == "approve"
+    assert out.usage.input_tokens == 0
+    assert out.usage.output_tokens == 0
+
+    # Boolean values must not coerce to 1.
+    queue.append(_ok_proc(usage={"input_tokens": True, "output_tokens": False}))
+    out2 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log2")
+    assert out2.usage.input_tokens == 0
+    assert out2.usage.output_tokens == 0
+
+
+async def test_unexpected_exception_in_run_structured_is_normalized_and_logged(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    log = tmp_path / "review.log"
+    # Non-JSON-serializable schema triggers TypeError in json.dump inside _write_schema_file.
+    bad_schema = {"type": "object", "bad": object()}
+    with pytest.raises(AdapterError, match="antigravity run failed") as ei:
+        await AntigravityAdapter().run_structured("p", bad_schema, "gemini-4-neon", tmp_path, log)
+    assert ei.value.transient is False
+    lines = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert lines[-1]["kind"] == "error"
+
+
+async def test_invoke_cancels_sibling_pipe_tasks_when_one_raises(spawn, tmp_path):
+    stderr_cancelled = False
+
+    class _BoomStdout:
+        async def read(self, _n: int = -1) -> bytes:
+            await asyncio.sleep(0)
+            raise RuntimeError("stdout exploded")
+
+    class _HangingStderr:
+        async def read(self, _n: int = -1) -> bytes:
+            nonlocal stderr_cancelled
+            try:
+                await asyncio.sleep(30)
+                return b""
+            except asyncio.CancelledError:
+                stderr_cancelled = True
+                raise
+
+    _, queue = spawn
+    proc = _FakeProc(b"")
+    proc.stdout = _BoomStdout()  # type: ignore[assignment]
+    proc.stderr = _HangingStderr()  # type: ignore[assignment]
+    queue.append(proc)
+
+    with pytest.raises(AdapterError, match="stdout exploded"):
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert stderr_cancelled is True
+
+
+async def test_writer_closed_before_conversation_cleanup(monkeypatch, tmp_path):
+    cleanup_started = asyncio.Event()
+    writer_closed_at_cleanup: list[bool] = []
+    orig_writer_cls = agy_mod.EventLogWriter
+
+    class _TrackingWriter(orig_writer_cls):
+        def __init__(self, *a, **k) -> None:
+            super().__init__(*a, **k)
+            self.was_closed = False
+            created_writers.append(self)
+
+        def close(self) -> None:
+            self.was_closed = True
+            super().close()
+
+    created_writers: list[_TrackingWriter] = []
+
+    async def slow_cleanup(_bin: str, _cid: str) -> None:
+        writer_closed_at_cleanup.append(created_writers[-1].was_closed)
+        cleanup_started.set()
+        await asyncio.sleep(30)
+
+    async def fake_exec(*_a, **_k):
+        return _ok_proc()
+
+    monkeypatch.setattr(agy_mod, "EventLogWriter", _TrackingWriter)
+    monkeypatch.setattr(agy_mod, "_cleanup_conversation", slow_cleanup)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+
+    task = asyncio.create_task(
+        AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    )
+    await cleanup_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert writer_closed_at_cleanup == [True]
 
 
 # --- preflight ------------------------------------------------------------------------
