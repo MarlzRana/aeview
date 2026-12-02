@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import signal
 import tempfile
 from collections.abc import Callable
@@ -76,6 +77,9 @@ _READ_ONLY_SETTINGS = json.dumps(
 
 # Cap on best-effort conversation cleanup (`agy conversations clean`) in finally.
 _CLEANUP_TIMEOUT = 10.0
+
+# Single-token allowlist for conversation IDs passed to `agy conversations clean --yes -- <id>`.
+_VALID_CONV_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 class AntigravityAdapter:
@@ -135,6 +139,13 @@ class AntigravityAdapter:
         except AdapterError as exc:
             writer.error(str(exc))
             raise
+        except Exception as exc:  # noqa: BLE001 - normalize EVERY other failure to AdapterError
+            # The dedup path catches only AdapterError/ValidationError, so an unnormalized
+            # exception would abort merge_reviews and strand the run non-terminal.
+            detail = str(exc)
+            msg = f"antigravity run failed: {detail}"
+            writer.error(msg)
+            raise AdapterError(msg, transient=looks_transient(detail)) from exc
         else:
             writer.result()
             return out
@@ -142,9 +153,9 @@ class AntigravityAdapter:
             if schema_path is not None:
                 with contextlib.suppress(OSError):
                     schema_path.unlink(missing_ok=True)
+            writer.close()
             if conv_id and not cancelled:
                 await _cleanup_conversation(agy_bin, conv_id[-1])
-            writer.close()
 
     async def run(
         self,
@@ -186,14 +197,14 @@ class AntigravityAdapter:
         assert proc.stdout is not None
         assert proc.stderr is not None
         payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+        read_task = asyncio.create_task(_read_jsonl(proc.stdout, writer, conv_id))
+        stderr_task = asyncio.create_task(proc.stderr.read())
+        stdin_task = asyncio.create_task(_feed_stdin(proc.stdin, payload))
+        io_tasks = (read_task, stderr_task, stdin_task)
         try:
             # Feed stdin concurrently with the readers so a large inline diff (>64 KB pipe buffer)
             # cannot deadlock while agy writes its opening `init` event.
-            events, stderr, _ = await asyncio.gather(
-                _read_jsonl(proc.stdout, writer, conv_id),
-                proc.stderr.read(),
-                _feed_stdin(proc.stdin, payload),
-            )
+            events, stderr, _ = await asyncio.gather(read_task, stderr_task, stdin_task)
             returncode = await proc.wait()
         except Exception as exc:  # noqa: BLE001 - normalize unexpected failures to AdapterError
             # CancelledError is a BaseException and is handled in the finally via _kill.
@@ -203,6 +214,11 @@ class AntigravityAdapter:
             ) from exc
         finally:
             await _kill(proc)
+            for task in io_tasks:
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(asyncio.gather(*io_tasks, return_exceptions=True))
 
         stderr_text = stderr.decode("utf-8", errors="replace")
         return events, returncode, stderr_text
@@ -314,7 +330,11 @@ def _write_schema_file(schema: dict) -> Path:
 
 async def _cleanup_conversation(agy_bin: str, conversation_id: str) -> None:
     """Best-effort, bounded deletion of THIS review's saved conversation dir."""
-    if not conversation_id or conversation_id.startswith("-"):
+    if (
+        not conversation_id
+        or ".." in conversation_id
+        or not _VALID_CONV_ID.fullmatch(conversation_id)
+    ):
         return
     proc: asyncio.subprocess.Process | None = None
     try:
@@ -417,14 +437,18 @@ def _consume_line(
 
 
 def _extract_conversation_id(event: dict) -> str | None:
-    cid = event.get("conversation_id")
-    if isinstance(cid, str) and cid:
-        return cid
-    result = event.get("result")
-    if isinstance(result, dict):
-        rcid = result.get("conversation_id")
-        if isinstance(rcid, str) and rcid:
-            return rcid
+    kind = event.get("event")
+    if kind == "init":
+        cid = event.get("conversation_id")
+        return cid if isinstance(cid, str) and cid else None
+    if kind == "result":
+        result = event.get("result")
+        if isinstance(result, dict):
+            rcid = result.get("conversation_id")
+            if isinstance(rcid, str) and rcid:
+                return rcid
+        cid = event.get("conversation_id")
+        return cid if isinstance(cid, str) and cid else None
     return None
 
 
@@ -438,6 +462,19 @@ def _last_result(events: list[dict]) -> dict | None:
     return None
 
 
+def _as_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (float, str)):
+        try:
+            return int(value)
+        except ValueError, OverflowError:
+            return 0
+    return 0
+
+
 def _usage_from_result(result: dict) -> Usage:
     # agy reports input/output tokens (plus thinking/cache metadata) and no USD cost — report
     # cost_usd=0.0, matching codex and copilot.
@@ -445,7 +482,7 @@ def _usage_from_result(result: dict) -> Usage:
     if not isinstance(u, dict):
         return Usage()
     return Usage(
-        input_tokens=int(u.get("input_tokens") or 0),
-        output_tokens=int(u.get("output_tokens") or 0),
+        input_tokens=_as_int(u.get("input_tokens")),
+        output_tokens=_as_int(u.get("output_tokens")),
         cost_usd=0.0,
     )
