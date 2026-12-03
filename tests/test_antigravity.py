@@ -3,18 +3,21 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from aeview.harness import antigravity as agy_mod
-from aeview.harness import get_adapter
-from aeview.harness.antigravity import AntigravityAdapter, _cleanup_conversation, _kill
+from aeview.harness import get_adapter, subproc
+from aeview.harness.antigravity import AntigravityAdapter, _cleanup_conversation
 from aeview.harness.base import AUTH_PROBE_TIMEOUT, AdapterError
+from aeview.harness.subproc import kill_group
 from aeview.process import TIMED_OUT, ProcResult
 from aeview.schema import duplicate_groups_json_schema
 
 _REVIEW = {"verdict": "approve", "summary": "ok", "findings": [], "next_steps": []}
+_OMIT = object()
 
 
 def _init_event(conv_id: str = "conv-123") -> dict:
@@ -31,17 +34,18 @@ def _result_event(
     status: str = "SUCCESS",
     response: str = "reviewed",
     error: str | None = None,
-    usage: dict | None = None,
+    usage: object = _OMIT,
     conv_id: str = "conv-123",
 ) -> dict:
     body: dict = {
         "conversation_id": conv_id,
         "status": status,
         "response": response,
-        "usage": usage
-        if usage is not None
-        else {"input_tokens": 120, "output_tokens": 35, "total_tokens": 155},
     }
+    if usage is _OMIT:
+        body["usage"] = {"input_tokens": 120, "output_tokens": 35, "total_tokens": 155}
+    elif usage is not None:
+        body["usage"] = usage
     if payload is not None:
         body["structured_output"] = payload
     if error is not None:
@@ -57,9 +61,11 @@ class _Sink:
     def __init__(self) -> None:
         self.written = bytearray()
         self.closed = False
+        self._wrote = asyncio.Event()
 
     def write(self, data: bytes) -> None:
         self.written.extend(data)
+        self._wrote.set()
 
     async def drain(self) -> None:
         return None
@@ -99,15 +105,17 @@ def _ok_proc(
     payload: dict | None = _REVIEW,
     *,
     conv_id: str = "conv-123",
-    usage: dict | None = None,
+    usage: object = _OMIT,
     response: str = "reviewed",
+    returncode: int = 0,
 ) -> _FakeProc:
     return _FakeProc(
         _jsonl(
             _init_event(conv_id),
             {"event": "step_update", "step_update": {"step_index": 0, "state": "DONE"}},
             _result_event(payload, conv_id=conv_id, usage=usage, response=response),
-        )
+        ),
+        returncode=returncode,
     )
 
 
@@ -134,6 +142,7 @@ def spawn(monkeypatch):
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
     return calls, queue
 
 
@@ -207,6 +216,34 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "conv-123"]
 
 
+async def test_stdin_is_fed_concurrently_with_stdout(spawn, tmp_path):
+    # A child that emits stdout only after reading stdin would deadlock if stdin were drained
+    # sequentially after stdout (or vice versa on a >64 KB inline diff). Wait on stdin's write
+    # event before yielding stdout and pin the PIPE spawn kwargs.
+    calls, queue = spawn
+    payload = _jsonl(_init_event(), _result_event())
+    proc = _FakeProc(b"")
+
+    class _WaitForStdin(_ByteStream):
+        def __init__(self) -> None:
+            super().__init__(payload)
+
+        async def read(self, _n: int = -1) -> bytes:
+            await proc.stdin._wrote.wait()
+            return await super().read(_n)
+
+    proc.stdout = _WaitForStdin()
+    queue.append(proc)
+
+    out = await AntigravityAdapter().run("REVIEW PROMPT", "gemini-4-neon", tmp_path, tmp_path / "l")
+    assert out.review.verdict == "approve"
+    assert calls[0]["kwargs"]["stdin"] == asyncio.subprocess.PIPE
+    assert calls[0]["kwargs"]["stdout"] == asyncio.subprocess.PIPE
+    assert calls[0]["kwargs"]["stderr"] == asyncio.subprocess.PIPE
+    assert b"REVIEW PROMPT" in bytes(proc.stdin.written)
+    assert proc.stdin.closed is True
+
+
 async def test_default_and_none_thinking_omit_effort(spawn, tmp_path):
     calls, queue = spawn
     queue.append(_ok_proc())
@@ -228,14 +265,20 @@ async def test_invalid_thinking_fails_fast_without_spawning(spawn, tmp_path):
     assert calls == []
 
 
-async def test_binary_override_used_for_run_and_cleanup(spawn, tmp_path):
+async def test_binary_override_used_for_run_and_cleanup(spawn, monkeypatch, tmp_path):
     calls, queue = spawn
+    which_calls: list[str] = []
+
+    def identity_which(name: str) -> str:
+        which_calls.append(name)
+        return name
+
+    monkeypatch.setattr("aeview.harness.antigravity.which", identity_which)
     queue.append(_ok_proc())
     await AntigravityAdapter("/opt/custom-agy").run("p", "gemini-4-neon", tmp_path, tmp_path / "l")
-    assert calls[0]["argv"][0] == "/bin/opt/custom-agy" or calls[0]["argv"][0].endswith(
-        "/opt/custom-agy"
-    )
-    assert calls[1]["argv"][0] == calls[0]["argv"][0]
+    assert which_calls == ["/opt/custom-agy"]
+    assert calls[0]["argv"][0] == "/opt/custom-agy"
+    assert calls[1]["argv"][0] == "/opt/custom-agy"
 
 
 async def test_run_structured_accepts_dedup_schema(spawn, tmp_path):
@@ -260,6 +303,17 @@ async def test_missing_binary_is_non_transient(monkeypatch, tmp_path):
     assert ei.value.transient is False
 
 
+async def test_spawn_file_not_found_error_reports_binary_not_found(monkeypatch, tmp_path):
+    async def fail_exec(*_a, **_k):
+        raise FileNotFoundError("vanished")
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fail_exec)
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    with pytest.raises(AdapterError, match="antigravity binary not found") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert ei.value.transient is False
+
+
 async def test_spawn_os_error_is_non_transient(monkeypatch, tmp_path):
     async def fail_exec(*_a, **_k):
         raise PermissionError("cannot execute")
@@ -271,15 +325,37 @@ async def test_spawn_os_error_is_non_transient(monkeypatch, tmp_path):
     assert ei.value.transient is False
 
 
-async def test_schema_file_write_oserror_is_normalized(monkeypatch, tmp_path):
+async def test_schema_file_mkstemp_oserror_is_normalized(monkeypatch, tmp_path):
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
     monkeypatch.setattr(
         "aeview.harness.antigravity.tempfile.mkstemp",
         lambda **_k: (_ for _ in ()).throw(OSError("disk full")),
     )
-    with pytest.raises(AdapterError, match="schema file") as ei:
+    with pytest.raises(AdapterError, match="create schema file") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is False
+
+
+async def test_schema_file_dump_oserror_unlinks_tempfile_and_normalizes(monkeypatch, tmp_path):
+    created: list[Path] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def tracking_mkstemp(**kwargs):
+        fd, raw_path = real_mkstemp(dir=tmp_path, **kwargs)
+        created.append(Path(raw_path))
+        return fd, raw_path
+
+    def fail_dump(*_a, **_k):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr("aeview.harness.antigravity.tempfile.mkstemp", tracking_mkstemp)
+    monkeypatch.setattr("aeview.harness.antigravity.json.dump", fail_dump)
+    with pytest.raises(AdapterError, match="write schema file") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert ei.value.transient is False
+    assert len(created) == 1
+    assert not created[0].exists()
 
 
 async def test_nonzero_exit_prefers_result_error_and_classifies_transient(spawn, tmp_path):
@@ -292,6 +368,14 @@ async def test_nonzero_exit_prefers_result_error_and_classifies_transient(spawn,
     with pytest.raises(AdapterError, match="rate limit exceeded") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is True
+
+
+async def test_nonzero_exit_beats_present_success_result(spawn, tmp_path):
+    _, queue = spawn
+    queue.append(_ok_proc(returncode=1))
+    with pytest.raises(AdapterError, match="antigravity exited 1") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert ei.value.transient is False
 
 
 async def test_nonzero_exit_timed_out_code_is_fail_fast(spawn, tmp_path):
@@ -322,6 +406,19 @@ async def test_result_status_error_on_rc0_classifies_transient(spawn, tmp_path):
     with pytest.raises(AdapterError, match="overloaded") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is True
+
+
+async def test_last_result_event_wins_over_earlier_error(spawn, tmp_path):
+    _, queue = spawn
+    stream = _jsonl(
+        _init_event(),
+        _result_event(None, status="ERROR", error="transient retry"),
+        _result_event(_REVIEW, status="SUCCESS", response="final ok"),
+    )
+    queue.append(_FakeProc(stream, returncode=0))
+    out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert out.review.verdict == "approve"
+    assert out.raw == "final ok"
 
 
 async def test_missing_result_event_is_non_transient(spawn, tmp_path):
@@ -415,7 +512,7 @@ async def test_jsonl_reassembles_chunks_and_tolerates_non_json_lines(spawn, tmp_
 
 async def test_timeout_fails_fast_and_cleans_up_conversation(monkeypatch, tmp_path):
     calls: list[list[str]] = []
-    seen_signals: list[signal.Signals] = []
+    seen_signals: list[int] = []
     init_bytes = _jsonl(_init_event("conv-timeout"))
 
     class _SlowProc(_FakeProc):
@@ -438,13 +535,16 @@ async def test_timeout_fails_fast_and_cleans_up_conversation(monkeypatch, tmp_pa
         return hang
 
     def fake_signal(_pid, sig):
+        if sig == 0:
+            return hang is not None and hang.returncode is None
         seen_signals.append(sig)
         if hang is not None:
             hang.returncode = -sig
+        return True
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(agy_mod, "_signal_group", fake_signal)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
 
     log = tmp_path / "review.log"
     with pytest.raises(AdapterError, match="timed out") as ei:
@@ -456,10 +556,10 @@ async def test_timeout_fails_fast_and_cleans_up_conversation(monkeypatch, tmp_pa
     assert lines[-1]["kind"] == "error"
 
 
-async def test_cancelled_error_propagates_and_signals_group(monkeypatch, tmp_path):
+async def test_cancelled_error_propagates_signals_group_and_cleans_up(monkeypatch, tmp_path):
     started = asyncio.Event()
-    seen_signals: list[signal.Signals] = []
-    cleanup_called = False
+    seen_signals: list[int] = []
+    cleanup_calls: list[list[str]] = []
 
     class _Hang(_FakeProc):
         def __init__(self) -> None:
@@ -473,21 +573,25 @@ async def test_cancelled_error_propagates_and_signals_group(monkeypatch, tmp_pat
     hang: _Hang | None = None
 
     async def fake_exec(*argv, **_k):
-        nonlocal hang, cleanup_called
-        if len(argv) >= 3 and list(argv[1:3]) == ["conversations", "clean"]:
-            cleanup_called = True
+        nonlocal hang
+        argv_list = list(argv)
+        if len(argv_list) >= 3 and argv_list[1:3] == ["conversations", "clean"]:
+            cleanup_calls.append(argv_list)
             return _FakeProc(b"", returncode=0)
         hang = _Hang()
         return hang
 
     def fake_signal(_pid, sig):
+        if sig == 0:
+            return hang is not None and hang.returncode is None
         seen_signals.append(sig)
         if hang is not None:
             hang.returncode = -sig
+        return True
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(agy_mod, "_signal_group", fake_signal)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
 
     task = asyncio.create_task(
         AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
@@ -497,22 +601,66 @@ async def test_cancelled_error_propagates_and_signals_group(monkeypatch, tmp_pat
     with pytest.raises(asyncio.CancelledError):
         await task
     assert signal.SIGTERM in seen_signals
-    assert cleanup_called is False
+    assert cleanup_calls == [["/bin/agy", "conversations", "clean", "--yes", "--", "conv-cancel"]]
 
 
 async def test_kill_escalates_when_term_is_ignored(monkeypatch):
-    seen: list[signal.Signals] = []
+    seen: list[int] = []
 
     def fake_signal(_pid, sig):
+        if sig == 0:
+            return signal.SIGKILL not in seen
         seen.append(sig)
+        return True
 
     async def expire(_awaitable, timeout=None):
         raise TimeoutError
 
     proc = _FakeProc(b"", returncode=None)
-    monkeypatch.setattr(agy_mod, "_signal_group", fake_signal)
-    monkeypatch.setattr(agy_mod.asyncio, "wait_for", expire)
-    await _kill(proc)  # type: ignore[arg-type]
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    monkeypatch.setattr(subproc.asyncio, "wait_for", expire)
+    await kill_group(proc, grace=0.01)  # type: ignore[arg-type]
+    assert seen == [signal.SIGTERM, signal.SIGKILL]
+
+
+async def test_kill_escalates_when_parent_exits_on_term_but_child_survives(monkeypatch):
+    seen: list[int] = []
+    child_alive = True
+
+    def fake_signal(_pid, sig):
+        nonlocal child_alive
+        if sig == 0:
+            return child_alive
+        seen.append(sig)
+        if sig == signal.SIGTERM:
+            # Parent exits immediately on SIGTERM, but a descendant stays alive in the group.
+            proc.returncode = -15
+        elif sig == signal.SIGKILL:
+            child_alive = False
+        return True
+
+    proc = _FakeProc(b"", returncode=None)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
+    assert seen == [signal.SIGTERM, signal.SIGKILL]
+
+
+async def test_kill_signals_surviving_group_even_when_parent_already_exited(monkeypatch):
+    seen: list[int] = []
+    child_alive = True
+
+    def fake_signal(_pid, sig):
+        nonlocal child_alive
+        if sig == 0:
+            return child_alive
+        seen.append(sig)
+        if sig == signal.SIGKILL:
+            child_alive = False
+        return True
+
+    proc = _FakeProc(b"", returncode=0)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
     assert seen == [signal.SIGTERM, signal.SIGKILL]
 
 
@@ -532,6 +680,50 @@ async def test_cleanup_ignores_invalid_ids_and_never_raises(monkeypatch):
     # Valid id invokes clean; failures are suppressed.
     await _cleanup_conversation("/bin/agy", "conv-123")
     assert called is True
+
+
+async def test_cleanup_timeout_kills_hung_clean_subprocess(monkeypatch, tmp_path):
+    clean_kwargs: list[dict] = []
+    clean_signals: list[int] = []
+
+    class _HungClean(_FakeProc):
+        def __init__(self) -> None:
+            super().__init__(b"", returncode=None)
+            self.pid = 7777
+
+        async def wait(self) -> int:
+            await asyncio.sleep(10)
+            return self.returncode if self.returncode is not None else 0
+
+    hung: _HungClean | None = None
+
+    async def fake_exec(*argv, **kwargs):
+        nonlocal hung
+        if len(argv) >= 3 and list(argv[1:3]) == ["conversations", "clean"]:
+            clean_kwargs.append(kwargs)
+            hung = _HungClean()
+            return hung
+        return _ok_proc()
+
+    def fake_signal(pid, sig):
+        if pid != 7777:
+            return False
+        if sig == 0:
+            return hung is not None and hung.returncode is None
+        clean_signals.append(sig)
+        if hung is not None:
+            hung.returncode = -sig
+        return True
+
+    monkeypatch.setattr(agy_mod, "_CLEANUP_TIMEOUT", 0.02)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+
+    out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert out.review.verdict == "approve"
+    assert clean_kwargs and clean_kwargs[0]["start_new_session"] is True
+    assert signal.SIGTERM in clean_signals
 
 
 async def test_non_lifecycle_event_conversation_id_is_ignored(spawn, tmp_path):
@@ -567,6 +759,25 @@ async def test_malformed_usage_fields_default_to_zero(spawn, tmp_path):
     out2 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log2")
     assert out2.usage.input_tokens == 0
     assert out2.usage.output_tokens == 0
+
+
+async def test_missing_or_non_dict_usage_falls_back_to_zeroed_usage(spawn, tmp_path):
+    _, queue = spawn
+    # `usage=None` omits the usage key entirely.
+    queue.append(_ok_proc(usage=None))
+    out1 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log1")
+    assert out1.review.verdict == "approve"
+    assert out1.usage.input_tokens == 0
+    assert out1.usage.output_tokens == 0
+    assert out1.usage.cost_usd == 0.0
+
+    # Non-dict usage value (e.g. a string) also falls back cleanly.
+    queue.append(_ok_proc(usage="unavailable"))
+    out2 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log2")
+    assert out2.review.verdict == "approve"
+    assert out2.usage.input_tokens == 0
+    assert out2.usage.output_tokens == 0
+    assert out2.usage.cost_usd == 0.0
 
 
 async def test_unexpected_exception_in_run_structured_is_normalized_and_logged(
@@ -641,6 +852,7 @@ async def test_writer_closed_before_conversation_cleanup(monkeypatch, tmp_path):
     monkeypatch.setattr(agy_mod, "_cleanup_conversation", slow_cleanup)
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
 
     task = asyncio.create_task(
         AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")

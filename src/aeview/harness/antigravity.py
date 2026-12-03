@@ -6,12 +6,14 @@ event on stdin so large inline diffs never hit OS argv limits. `agy` validates a
 against the JSON Schema and emits `structured_output` on the terminal `result` event
 (`schema_support="validated"`).
 
-Read-only is enforced by session-only `--settings` JSON (never saved):
+Read-only is enforced by session-only `--settings` JSON (never saved), live-verified against
+`agy 1.5.20`:
 - `toolPermission: "request-review"` auto-denies any unapproved prompt in headless mode;
 - `allowNonWorkspaceAccess: true` preserves aeview's read-anywhere contract (references beside
   REVIEWER.md and frozen diffs under `~/.aeview/runs/`);
 - `enableTerminalSandbox: true` as defense-in-depth;
-- `permissions.deny` blocks `write_file(*)` / `write_file(/)`, `command(*)` (agy's terminal
+- `permissions.deny` blocks `write_file(*)` / `write_file(/)` (blocking file creation and edits
+  such as `write_to_file` and `edit_file` inside and outside cwd), `command(*)` (agy's terminal
   sandbox allows workspace writes, so shell execution is denied — matching Copilot's policy),
   `read_url(*)`, `execute_url(*)`, `mcp(*)`, and `unsandboxed(*)`. Deny rules take highest
   precedence over any user `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
@@ -29,9 +31,9 @@ import contextlib
 import json
 import os
 import re
-import signal
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from shutil import which
 
@@ -49,6 +51,7 @@ from .base import (
     run_review,
 )
 from .eventlog import EventLogWriter
+from .subproc import feed_stdin, kill_group, read_jsonl
 
 # Valid `--effort` levels accepted by the `agy` CLI; "default"/None leaves the flag unset.
 _EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -82,6 +85,21 @@ _CLEANUP_TIMEOUT = 10.0
 _VALID_CONV_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
+@dataclass(slots=True)
+class _StreamState:
+    """In-memory projection of the stream-json output (O(1) memory; raw events go to review.log)."""
+
+    conversation_id: str | None = None
+    last_result: dict | None = None
+
+    def observe(self, event: dict) -> None:
+        cid = _extract_conversation_id(event)
+        if cid is not None:
+            self.conversation_id = cid
+        if event.get("event") == "result" and isinstance(event.get("result"), dict):
+            self.last_result = event["result"]
+
+
 class AntigravityAdapter:
     name: str = "antigravity"
     schema_support: SchemaSupport = "validated"
@@ -112,16 +130,13 @@ class AntigravityAdapter:
         agy_bin = self._resolve_binary()
         writer = EventLogWriter(log_path, harness=self.name, model=model)
         schema_path: Path | None = None
-        conv_id: list[str] = []
-        cancelled = False
+        state = _StreamState()
         try:
             schema_path = _write_schema_file(schema)
             argv = self._argv(agy_bin, schema_path, model, effort)
             async with asyncio.timeout(timeout):
-                events, returncode, stderr_text = await self._invoke(
-                    argv, prompt, cwd, writer, conv_id
-                )
-            out = self._interpret(events, returncode, stderr_text)
+                returncode, stderr_text = await self._invoke(argv, prompt, cwd, writer, state)
+            out = self._interpret(state.last_result, returncode, stderr_text)
             if validate is not None:
                 try:
                     validate(out.payload)
@@ -129,9 +144,6 @@ class AntigravityAdapter:
                     raise AdapterError(
                         f"antigravity output failed schema validation: {exc}"
                     ) from exc
-        except asyncio.CancelledError:
-            cancelled = True
-            raise
         except TimeoutError as exc:
             msg = f"antigravity timed out after {timeout}s"
             writer.error(msg)
@@ -154,8 +166,8 @@ class AntigravityAdapter:
                 with contextlib.suppress(OSError):
                     schema_path.unlink(missing_ok=True)
             writer.close()
-            if conv_id and not cancelled:
-                await _cleanup_conversation(agy_bin, conv_id[-1])
+            if state.conversation_id:
+                await _cleanup_conversation(agy_bin, state.conversation_id)
 
     async def run(
         self,
@@ -176,9 +188,9 @@ class AntigravityAdapter:
         prompt: str,
         cwd: Path,
         writer: EventLogWriter,
-        conv_id: list[str],
-    ) -> tuple[list[dict], int, str]:
-        """Spawn `agy`, stream NDJSON stdin/stdout concurrently, return (events, rc, stderr)."""
+        state: _StreamState,
+    ) -> tuple[int, str]:
+        """Spawn `agy`, stream NDJSON stdin/stdout concurrently, return (rc, stderr)."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -197,23 +209,23 @@ class AntigravityAdapter:
         assert proc.stdout is not None
         assert proc.stderr is not None
         payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
-        read_task = asyncio.create_task(_read_jsonl(proc.stdout, writer, conv_id))
+        read_task = asyncio.create_task(read_jsonl(proc.stdout, writer, state.observe))
         stderr_task = asyncio.create_task(proc.stderr.read())
-        stdin_task = asyncio.create_task(_feed_stdin(proc.stdin, payload))
+        stdin_task = asyncio.create_task(feed_stdin(proc.stdin, payload))
         io_tasks = (read_task, stderr_task, stdin_task)
         try:
             # Feed stdin concurrently with the readers so a large inline diff (>64 KB pipe buffer)
             # cannot deadlock while agy writes its opening `init` event.
-            events, stderr, _ = await asyncio.gather(read_task, stderr_task, stdin_task)
+            _, stderr, _ = await asyncio.gather(read_task, stderr_task, stdin_task)
             returncode = await proc.wait()
         except Exception as exc:  # noqa: BLE001 - normalize unexpected failures to AdapterError
-            # CancelledError is a BaseException and is handled in the finally via _kill.
+            # CancelledError is a BaseException and is handled in the finally via kill_group.
             detail = str(exc)
             raise AdapterError(
                 f"antigravity run failed: {detail}", transient=looks_transient(detail)
             ) from exc
         finally:
-            await _kill(proc)
+            await kill_group(proc)
             for task in io_tasks:
                 if not task.done():
                     task.cancel()
@@ -221,7 +233,7 @@ class AntigravityAdapter:
                 await asyncio.shield(asyncio.gather(*io_tasks, return_exceptions=True))
 
         stderr_text = stderr.decode("utf-8", errors="replace")
-        return events, returncode, stderr_text
+        return returncode, stderr_text
 
     def _argv(
         self,
@@ -248,8 +260,9 @@ class AntigravityAdapter:
             argv.extend(["--effort", effort])
         return argv
 
-    def _interpret(self, events: list[dict], returncode: int, stderr_text: str) -> StructuredOutput:
-        result = _last_result(events)
+    def _interpret(
+        self, result: dict | None, returncode: int, stderr_text: str
+    ) -> StructuredOutput:
         result_error = (
             str(result["error"]).strip() if result is not None and result.get("error") else ""
         )
@@ -315,17 +328,15 @@ def _write_schema_file(schema: dict) -> Path:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(schema, fh)
-    except OSError as exc:
+        return path
+    except BaseException as exc:
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
-        raise AdapterError(
-            f"antigravity failed to write schema file: {exc}", transient=False
-        ) from exc
-    except BaseException:
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
+        if isinstance(exc, OSError):
+            raise AdapterError(
+                f"antigravity failed to write schema file: {exc}", transient=False
+            ) from exc
         raise
-    return path
 
 
 async def _cleanup_conversation(agy_bin: str, conversation_id: str) -> None:
@@ -356,109 +367,21 @@ async def _cleanup_conversation(agy_bin: str, conversation_id: str) -> None:
         pass
     finally:
         if proc is not None:
-            await _kill(proc)
+            await kill_group(proc)
 
 
-async def _feed_stdin(stdin: asyncio.StreamWriter, text: str) -> None:
-    # Swallow BrokenPipe/ConnectionReset (child already exited on bad model/flags) so gather still
-    # yields stdout/stderr and we report the real exit diagnostic rather than a pipe error.
-    try:
-        stdin.write(text.encode("utf-8"))
-        await stdin.drain()
-        stdin.close()
-        await stdin.wait_closed()
-    except BrokenPipeError, ConnectionResetError:
-        return
-
-
-async def _kill(proc: asyncio.subprocess.Process) -> None:
-    # Spawned with start_new_session=True so agy and any children share one process group.
-    # TERM first with a shielded grace period, then KILL the group so nothing is orphaned.
-    if proc.returncode is not None:
-        return
-    pid = proc.pid
-    if pid is None:
-        return
-    _signal_group(pid, signal.SIGTERM)
-    with contextlib.suppress(TimeoutError, asyncio.CancelledError):
-        await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2.0)
-    if proc.returncode is None:
-        _signal_group(pid, signal.SIGKILL)
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.shield(proc.wait())
-
-
-def _signal_group(pid: int, sig: signal.Signals) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pid, sig)
-
-
-async def _read_jsonl(
-    stream: asyncio.StreamReader, writer: EventLogWriter, conv_id: list[str]
-) -> list[dict]:
-    """Read NDJSON stdout, tee each object to the live event log, and record conversation_id."""
-    events: list[dict] = []
-    buf = b""
-    while True:
-        chunk = await stream.read(65536)
-        if not chunk:
-            break
-        buf += chunk
-        while True:
-            nl = buf.find(b"\n")
-            if nl == -1:
-                break
-            line, buf = buf[:nl], buf[nl + 1 :]
-            if line.endswith(b"\r"):
-                line = line[:-1]
-            _consume_line(line, events, writer, conv_id)
-    if buf:
-        _consume_line(buf, events, writer, conv_id)
-    return events
-
-
-def _consume_line(
-    line: bytes, events: list[dict], writer: EventLogWriter, conv_id: list[str]
-) -> None:
-    text = line.decode("utf-8", errors="replace").strip()
-    if not text:
-        return
-    try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
-        writer.append({"type": "aeview.non_json", "line": text})
-        return
-    writer.append(obj)
-    if isinstance(obj, dict):
-        events.append(obj)
-        cid = _extract_conversation_id(obj)
-        if cid:
-            conv_id.append(cid)
+def _nonempty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def _extract_conversation_id(event: dict) -> str | None:
     kind = event.get("event")
     if kind == "init":
-        cid = event.get("conversation_id")
-        return cid if isinstance(cid, str) and cid else None
+        return _nonempty_str(event.get("conversation_id"))
     if kind == "result":
         result = event.get("result")
-        if isinstance(result, dict):
-            rcid = result.get("conversation_id")
-            if isinstance(rcid, str) and rcid:
-                return rcid
-        cid = event.get("conversation_id")
-        return cid if isinstance(cid, str) and cid else None
-    return None
-
-
-def _last_result(events: list[dict]) -> dict | None:
-    for event in reversed(events):
-        if event.get("event") != "result":
-            continue
-        result = event.get("result")
-        if isinstance(result, dict):
-            return result
+        nested = _nonempty_str(result.get("conversation_id")) if isinstance(result, dict) else None
+        return nested or _nonempty_str(event.get("conversation_id"))
     return None
 
 

@@ -84,6 +84,7 @@ reads the manifest (liveness-adjusted) and renders progress; `--wait` polls to t
 | `harness/base.py` | The `Adapter` Protocol, `AdapterError(transient)`, `SchemaSupport`, `get_adapter` registry. |
 | `harness/{antigravity,claude_code,codex,copilot,pi}.py` | The five adapters (see Harnesses). |
 | `harness/prompt_schema.py` | Shared prompt-embed + JSON extract for `schema_support="prompt"` adapters. |
+| `harness/subproc.py` | Shared async subprocess helpers (stdin feed, process-group kill, NDJSON reader) for CLI adapters. |
 | `harness/eventlog.py` | Best-effort live JSONL event log per invocation (never raises). |
 
 ### Load-bearing invariants (don't break these)
