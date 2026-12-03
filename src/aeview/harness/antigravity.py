@@ -225,12 +225,14 @@ class AntigravityAdapter:
                 f"antigravity run failed: {detail}", transient=looks_transient(detail)
             ) from exc
         finally:
-            await kill_group(proc)
-            for task in io_tasks:
-                if not task.done():
-                    task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.shield(asyncio.gather(*io_tasks, return_exceptions=True))
+            try:
+                await kill_group(proc)
+            finally:
+                for task in io_tasks:
+                    if not task.done():
+                        task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(asyncio.gather(*io_tasks, return_exceptions=True))
 
         stderr_text = stderr.decode("utf-8", errors="replace")
         return returncode, stderr_text
@@ -275,7 +277,9 @@ class AntigravityAdapter:
         if result is None:
             raise AdapterError("antigravity produced no result event", transient=False)
         if result.get("status") != "SUCCESS":
-            detail = result_error or str(result.get("status") or "unknown error")
+            detail = (
+                result_error or stderr_text.strip() or str(result.get("status") or "unknown error")
+            )
             raise AdapterError(
                 f"antigravity reported an error: {detail}",
                 transient=looks_transient(detail),
