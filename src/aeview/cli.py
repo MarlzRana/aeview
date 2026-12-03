@@ -1255,6 +1255,8 @@ def post_comments_cmd(
             )
         raise typer.Exit(EXIT_APPROVE)
 
+    prev_overall = manifest.overall
+    prev_finished_at = manifest.finished_at
     created_post = existing_post is None
     prev_attempted = existing_post.review_attempted if existing_post is not None else False
     prev_url = existing_post.review_url if existing_post is not None else None
@@ -1272,38 +1274,50 @@ def post_comments_cmd(
         pr_post.head_sha = recorded_pr.head_sha
         pr_post.review_attempted = True
         pr_post.review_url = None
+    # Own the run while posting and cleaning up its progress comment, matching
+    # `_run_reviews_and_merge` and the post-only path in `resume`: a concurrent `resume`,
+    # `prune_runs`, or progress sweep sees a live run and won't delete or clobber it mid-post.
+    manifest.overall = "running"
+    manifest.finished_at = None
+    manifest.pid = os.getpid()
     store.write_manifest(manifest)
 
     try:
-        posted = post_review(
-            live.target,
-            report,
-            rid,
-            diff,
-            recorded_pr.head_sha,
-            cwd,
-            roster=roster,
-        )
-    except GitHubError as exc:
-        if not isinstance(exc, AmbiguousPostError):
-            # Definite rejection: nothing was posted. Restore prior state so a retry isn't
-            # blocked by a false ambiguous flag (and --force doesn't erase an earlier review_url).
-            if created_post:
-                manifest.pr_post = None
-            else:
-                pr_post.review_attempted = prev_attempted
-                pr_post.review_url = prev_url
-            store.write_manifest(manifest)
-        typer.echo(f"aeview: {exc}", err=True)
-        raise typer.Exit(EXIT_ERROR) from exc
+        try:
+            posted = post_review(
+                live.target,
+                report,
+                rid,
+                diff,
+                recorded_pr.head_sha,
+                cwd,
+                roster=roster,
+            )
+        except GitHubError as exc:
+            if not isinstance(exc, AmbiguousPostError):
+                # Definite rejection: nothing was posted. Restore prior state so a retry isn't
+                # blocked by a false ambiguous flag (and --force keeps any earlier review_url).
+                if created_post:
+                    manifest.pr_post = None
+                else:
+                    pr_post.review_attempted = prev_attempted
+                    pr_post.review_url = prev_url
+            typer.echo(f"aeview: {exc}", err=True)
+            raise typer.Exit(EXIT_ERROR) from exc
 
-    pr_post.review_url = posted.url
-    store.write_manifest(manifest)
-    if pr_post.progress_comment_id is not None and delete_comment(
-        live.target, pr_post.progress_comment_id, cwd
-    ):
-        pr_post.progress_comment_id = None
+        pr_post.review_url = posted.url
         store.write_manifest(manifest)
+        if pr_post.progress_comment_id is not None and delete_comment(
+            live.target, pr_post.progress_comment_id, cwd
+        ):
+            pr_post.progress_comment_id = None
+    finally:
+        if prev_overall == "running":
+            _mark_terminal(store, manifest, report)
+        else:
+            manifest.overall = prev_overall
+            manifest.finished_at = prev_finished_at
+            store.write_manifest(manifest)
 
     if json_out:
         typer.echo(

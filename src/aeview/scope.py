@@ -439,37 +439,63 @@ def _resolve_effective_pr(cwd: Path, value: str | None) -> ResolvedScope:
     return _result("effective-pr", base_ref, diff, [f"git diff {mb}"], commits)
 
 
+@dataclass(slots=True)
+class _PrSnapshot:
+    target: PrTarget | None
+    head_sha: str | None
+    base_ref: str | None
+
+
+def _pr_snapshot(cwd: Path, value: str | None) -> _PrSnapshot | None:
+    """Read PR identity, head SHA, and base branch in a single `gh pr view` call."""
+    data = _pr_view_fields(cwd, value, ["number", "url", "baseRefName", "headRefOid"])
+    if data is None:
+        return None
+    number, url = data.get("number"), data.get("url")
+    target = (
+        PrTarget.from_url(number, url)
+        if isinstance(number, int) and not isinstance(number, bool) and isinstance(url, str) and url
+        else None
+    )
+    raw_head = data.get("headRefOid")
+    raw_base = data.get("baseRefName")
+    return _PrSnapshot(
+        target=target,
+        head_sha=raw_head if isinstance(raw_head, str) and raw_head else None,
+        base_ref=raw_base if isinstance(raw_base, str) and raw_base else None,
+    )
+
+
 def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedScope:
     # capture_head is set on every real `aeview run --scope pr` (skipped on dry-run and direct
-    # calls without capture). We bracket the diff fetch with head reads: if the head is identical
-    # before and after, it's the exact commit `gh pr diff` was computed against, so comments (now
-    # or later via `aeview post-comments`) anchor to the reviewed commit — never a commit pushed
-    # later. If a push lands mid-fetch (head moved), leave head_sha None.
+    # calls without capture). We bracket the diff fetch with two PR snapshots: if both headRefOid
+    # and baseRefName are identical before and after, the diff matches that exact PR state so
+    # comments (now or later via `aeview post-comments`) anchor safely. If either moves mid-fetch
+    # (a push or base-branch retarget), leave head_sha None so nothing anchors to a mismatched diff.
     notice = _await_push_and_notice(cwd, value) if capture_head else None
-    head_before = _pr_head(cwd, value) if capture_head else None
+    before = _pr_snapshot(cwd, value) if capture_head else None
     args = ["pr", "diff"] + ([value] if value else [])
     diff = _gh(args, cwd)
-    # Pin the head only if the pre-diff read succeeded and the post-diff read still matches it. The
-    # `head_before and` guard short-circuits the second read when capture is off / the first failed.
-    head_sha = None
-    if head_before and head_before == _pr_head(cwd, value):
-        head_sha = head_before
+    head_sha: str | None = None
     pr_target: PrTarget | None = None
     base: str | None = None
     if capture_head:
-        meta = _pr_view_fields(cwd, value, ["number", "url", "baseRefName"])
-        if meta:
-            number, url = meta.get("number"), meta.get("url")
-            if (
-                isinstance(number, int)
-                and not isinstance(number, bool)
-                and isinstance(url, str)
-                and url
-            ):
-                pr_target = PrTarget.from_url(number, url)
-            raw_base = meta.get("baseRefName")
-            if isinstance(raw_base, str) and raw_base:
-                base = raw_base
+        # Short-circuit the post-diff read when the pre-diff snapshot failed or had no head SHA.
+        after = _pr_snapshot(cwd, value) if before and before.head_sha else None
+        if (
+            before is not None
+            and after is not None
+            and before.head_sha
+            and before.head_sha == after.head_sha
+            and before.base_ref == after.base_ref
+        ):
+            head_sha = before.head_sha
+            pr_target = after.target or before.target
+            base = before.base_ref
+        else:
+            pr_target = (after.target if after else None) or (before.target if before else None)
+            if before and (after is None or before.base_ref == after.base_ref):
+                base = before.base_ref
     elif not value:
         base = _pr_base(cwd)
     # PR diff is fetched over the network; the read-only sandbox blocks re-fetching, so

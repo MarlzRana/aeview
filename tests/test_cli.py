@@ -1307,3 +1307,50 @@ def test_resume_after_manual_post_comments_does_not_auto_post(
     assert pr_post is not None and pr_post.review_url is None and not pr_post.review_attempted
     assert CliRunner().invoke(app, ["post-comments", store.run_id]).exit_code == 0
     assert _gh_calls(log) == [("POST", "repos/o/r/pulls/7/reviews")]
+
+
+def test_post_comments_cmd_marks_run_live_while_posting(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch
+):
+    # Mirrors test_post_comments_posts_while_the_run_still_reads_live: a concurrent resume,
+    # prune_runs, or progress sweep must see `running` while posting and deleting the comment,
+    # and the original terminal state + finished_at must be restored afterward (even on failure).
+    from aeview import cli
+    from aeview.github import GitHubError
+
+    real_post = cli.post_review
+    real_delete = cli.delete_comment
+    monkeypatch.setattr(
+        cli, "post_review", lambda *a, **k: (_ for _ in ()).throw(GitHubError("HTTP 422"))
+    )
+    monkeypatch.chdir(git_repo)
+    CliRunner().invoke(app, ["run", "--scope", "pr", "--reviewers", "default", "--post-comments"])
+    store = _only_run()
+    orig_finished = store.read_manifest().finished_at
+
+    seen: list[tuple[str, str]] = []
+
+    def spy_post(target, report, run_id, *rest, **kwargs):
+        seen.append(("post", RunStore(run_id).read_manifest().overall))
+        return real_post(target, report, run_id, *rest, **kwargs)
+
+    def spy_delete(target, comment_id, cwd):
+        seen.append(("delete", store.read_manifest().overall))
+        return real_delete(target, comment_id, cwd)
+
+    monkeypatch.setattr(cli, "post_review", spy_post)
+    monkeypatch.setattr(cli, "delete_comment", spy_delete)
+    assert CliRunner().invoke(app, ["post-comments", store.run_id]).exit_code == 0
+    assert seen == [("post", "running"), ("delete", "running")]
+    after = store.read_manifest()
+    assert after.overall == "done" and after.finished_at == orig_finished
+
+    # Also restores terminal state when posting fails.
+    def fail_post(target, report, run_id, *rest, **kwargs):
+        assert RunStore(run_id).read_manifest().overall == "running"
+        raise GitHubError("HTTP 422")
+
+    monkeypatch.setattr(cli, "post_review", fail_post)
+    assert CliRunner().invoke(app, ["post-comments", store.run_id, "--force"]).exit_code == 2
+    after_fail = store.read_manifest()
+    assert after_fail.overall == "done" and after_fail.finished_at == orig_finished

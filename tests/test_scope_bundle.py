@@ -374,10 +374,32 @@ def test_pr_scope_head_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monk
     # matches -> head_sha is None (posting then drops to a summary-only comment).
     from aeview import scope
 
-    heads = iter(["sha_before", "sha_after"])
-    monkeypatch.setattr(scope, "_pr_head", lambda cwd, value: next(heads))
+    snaps = iter(
+        [
+            scope._PrSnapshot(target=None, head_sha="sha_before", base_ref="main"),
+            scope._PrSnapshot(target=None, head_sha="sha_after", base_ref="main"),
+        ]
+    )
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
     r = _resolve(git_repo, "pr", capture_head=True)
     assert r.head_sha is None
+
+
+def test_pr_scope_base_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monkeypatch):
+    # If the PR base branch is retargeted mid-fetch, the diff may belong to the old base even when
+    # headRefOid is unchanged -> drop the pin so comments cannot anchor to a mismatched diff.
+    from aeview import scope
+
+    snaps = iter(
+        [
+            scope._PrSnapshot(target=None, head_sha="same_sha", base_ref="feat/parent"),
+            scope._PrSnapshot(target=None, head_sha="same_sha", base_ref="main"),
+        ]
+    )
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
+    r = _resolve(git_repo, "pr", capture_head=True)
+    assert r.head_sha is None
+    assert r.spec.base is None
 
 
 # --- effective-pr (local remote + fetch) ----------------------------------------------
@@ -547,7 +569,10 @@ def test_pr_scope_stalled_gh_cannot_outlast_the_wait(pushed_pr, stub_gh, monkeyp
     def stall_on_first_poll(cwd, value, timeout=30.0):
         calls["n"] += 1
         pushed_pr.state["stall"] = calls["n"] == 1  # this poll stalls for its whole budget
-        return real_head(cwd, value, timeout)
+        try:
+            return real_head(cwd, value, timeout)
+        finally:
+            pushed_pr.state["stall"] = False
 
     monkeypatch.setattr(scope, "_pr_head", stall_on_first_poll)
     started = time.monotonic()
@@ -653,14 +678,17 @@ def test_pr_scope_head_moving_mid_fetch_still_drops_the_pin(pushed_pr, stub_gh, 
     from aeview import scope
 
     pushed_pr.state["lag"] = 2  # settle read + first poll stale; the poll after that converges
-    real_head = scope._pr_head
+    real_snap = scope._pr_snapshot
     calls = {"n": 0}
 
-    def moves_during_the_bracket(cwd, value, timeout=30.0):
+    def moves_during_the_bracket(cwd, value):
         calls["n"] += 1
-        return "f" * 40 if calls["n"] == 3 else real_head(cwd, value, timeout)
+        snap = real_snap(cwd, value)
+        if snap is not None and calls["n"] == 1:
+            snap.head_sha = "f" * 40
+        return snap
 
-    monkeypatch.setattr(scope, "_pr_head", moves_during_the_bracket)
+    monkeypatch.setattr(scope, "_pr_snapshot", moves_during_the_bracket)
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
     assert r.head_sha is None
 
