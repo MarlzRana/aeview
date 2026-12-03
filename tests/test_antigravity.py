@@ -408,6 +408,15 @@ async def test_result_status_error_on_rc0_classifies_transient(spawn, tmp_path):
     assert ei.value.transient is True
 
 
+async def test_result_status_error_on_rc0_falls_back_to_stderr(spawn, tmp_path):
+    _, queue = spawn
+    stream = _jsonl(_init_event(), _result_event(None, status="ERROR"))
+    queue.append(_FakeProc(stream, stderr=b"rate limit exceeded\n", returncode=0))
+    with pytest.raises(AdapterError, match="rate limit exceeded") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert ei.value.transient is True
+
+
 async def test_last_result_event_wins_over_earlier_error(spawn, tmp_path):
     _, queue = spawn
     stream = _jsonl(
@@ -661,6 +670,38 @@ async def test_kill_signals_surviving_group_even_when_parent_already_exited(monk
     proc = _FakeProc(b"", returncode=0)
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
+    assert seen == [signal.SIGTERM, signal.SIGKILL]
+
+
+async def test_kill_re_raises_cancelled_error_during_surviving_descendant_grace(monkeypatch):
+    seen: list[int] = []
+    sleeping = asyncio.Event()
+    child_alive = True
+
+    def fake_signal(_pid, sig):
+        nonlocal child_alive
+        if sig == 0:
+            return child_alive
+        seen.append(sig)
+        if sig == signal.SIGKILL:
+            child_alive = False
+        return True
+
+    orig_sleep = asyncio.sleep
+
+    async def slow_sleep(_delay: float) -> None:
+        sleeping.set()
+        await orig_sleep(30)
+
+    proc = _FakeProc(b"", returncode=0)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    monkeypatch.setattr(subproc.asyncio, "sleep", slow_sleep)
+
+    task = asyncio.create_task(kill_group(proc, grace=10.0))  # type: ignore[arg-type]
+    await sleeping.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
     assert seen == [signal.SIGTERM, signal.SIGKILL]
 
 

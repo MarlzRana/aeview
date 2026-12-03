@@ -8,7 +8,6 @@ so both CLI adapters share one tested implementation.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import signal
@@ -57,12 +56,16 @@ async def kill_group(proc: asyncio.subprocess.Process, *, grace: float = 2.0) ->
         return
     loop = asyncio.get_running_loop()
     deadline = loop.time() + grace
+    cancelled = False
     if not signal_group(pid, signal.SIGTERM):
         if proc.returncode is None:
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await asyncio.shield(proc.wait())
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
         return
-    cancelled = False
     if proc.returncode is None:
         remaining = max(0.0, deadline - loop.time())
         try:
@@ -84,8 +87,12 @@ async def kill_group(proc: asyncio.subprocess.Process, *, grace: float = 2.0) ->
     if proc.returncode is None or signal_group(pid, 0):
         signal_group(pid, signal.SIGKILL)
         if proc.returncode is None:
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await asyncio.shield(proc.wait())
+            except asyncio.CancelledError:
+                cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 async def read_jsonl(

@@ -620,7 +620,8 @@ async def test_kill_escalates_on_cancelled_wait(monkeypatch):
     proc.pid = 4242
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     monkeypatch.setattr(subproc.asyncio, "wait_for", cancelled)
-    await kill_group(proc)  # type: ignore[arg-type]
+    with pytest.raises(asyncio.CancelledError):
+        await kill_group(proc)  # type: ignore[arg-type]
     assert seen == [signal.SIGTERM, signal.SIGKILL]
 
 
