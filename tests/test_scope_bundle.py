@@ -353,10 +353,20 @@ def test_pr_scope_uses_gh_diff(git_repo, stub_gh):
 
 
 def test_pr_scope_captures_head_for_posting(git_repo, stub_gh):
-    # With capture_head (set when --post-comments), the head the diff was taken against is pinned so
-    # posted comments anchor to it. The stub reports a stable head before + after the diff.
+    # With capture_head, the head, PR target, and base branch are pinned so posted comments (now
+    # or later via `aeview post-comments`) anchor to the reviewed commit and detect PR drift.
     r = _resolve(git_repo, "pr", capture_head=True)
     assert r.head_sha == "deadbeefcafe"
+    assert r.spec.base == "main"
+    assert r.pr_target is not None
+    assert (r.pr_target.number, r.pr_target.owner, r.pr_target.repo) == (7, "o", "r")
+
+
+def test_pr_scope_captures_target_and_base_with_explicit_pr_number(git_repo, stub_gh):
+    r = _resolve(git_repo, "pr", "7", capture_head=True)
+    assert r.head_sha == "deadbeefcafe"
+    assert r.spec.base == "main"
+    assert r.pr_target is not None and r.pr_target.number == 7
 
 
 def test_pr_scope_head_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monkeypatch):
@@ -463,6 +473,7 @@ def pushed_pr(git_repo, tmp_path, monkeypatch):
             "number": state["current"]
             if value is None and names == ["number"]
             else state["number"],
+            "url": f"https://github.com/o/r/pull/{state['number']}",
             "headRefName": state["branch"],
             "baseRefName": "main",
         }

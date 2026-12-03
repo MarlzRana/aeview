@@ -10,6 +10,7 @@ from aeview import github
 from aeview.github import (
     BuiltReview,
     GitHubError,
+    LivePrState,
     PrTarget,
     _anchor_span,
     _diff_anchorable_lines,
@@ -19,6 +20,7 @@ from aeview.github import (
     open_progress,
     post_review,
     render_progress,
+    resolve_pr_state,
     resolve_pr_target,
     roster_status,
 )
@@ -447,6 +449,23 @@ def test_resolve_pr_target_closed_pr_errors(tmp_path, stub_gh, monkeypatch):
     monkeypatch.setenv("AEVIEW_GH_PR_STATE", "MERGED")
     with pytest.raises(GitHubError, match="open PR.*merged"):
         resolve_pr_target(tmp_path, None)
+
+
+def test_resolve_pr_state_returns_target_head_and_base(tmp_path, stub_gh):
+    state = resolve_pr_state(tmp_path, "https://github.com/o/r/pull/7")
+    assert state == LivePrState(
+        target=PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r"),
+        head_sha="deadbeefcafe",
+        base_ref="main",
+    )
+
+
+def test_resolve_pr_state_not_found_formats_url_without_hash(tmp_path, stub_gh, monkeypatch):
+    monkeypatch.setenv("AEVIEW_GH_NO_PR", "1")
+    with pytest.raises(GitHubError, match="PR https://github.com/o/r/pull/7") as info:
+        resolve_pr_state(tmp_path, "https://github.com/o/r/pull/7")
+    assert "#https://" not in str(info.value)
+    assert "without --post-comments" not in str(info.value)
 
 
 # --- post_review ----------------------------------------------------------------------

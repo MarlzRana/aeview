@@ -178,6 +178,13 @@ identity), so it carries a visible `aeview (automated review panel)` badge and n
 behind each finding. `--post-comments` requires an **open** PR and authenticated `gh`, and it's an
 error to pass it with any scope other than `pr`.
 
+Already ran `aeview run --scope pr` without `--post-comments`? Publish its merged report without
+re-running the panel using **`aeview post-comments [run-id]`** (defaults to the latest run; accepts
+`--dry-run`, `--json`, and `--force`). It requires a finished `--scope pr` run with a recorded PR
+head commit, verifies that the PR is still open and unchanged (same head commit and base branch),
+and refuses to double-post a run that was already posted or had an ambiguous post attempt unless
+`--force` is passed.
+
 ## Reviewers
 
 A reviewer lives at `.aeview/reviewers/<name>/REVIEWER.md`: YAML frontmatter + a prompt body.
@@ -411,6 +418,7 @@ are camelCase; the JSON run artifacts (`report.json`, `review.json`) use snake_c
 | `aeview run` | Run reviewers over a scope; print the **gate** (verdict + findings, see below) and exit `0/1/2`. |
 | `aeview status [run-id]` | Per-review progress + coverage (defaults to the latest run). `--wait` blocks to a terminal state and adopts its exit code. |
 | `aeview result [run-id]` | Print a finished run's **full** report; exit with its `0/1/2` code. |
+| `aeview post-comments [run-id]` | Post a finished `--scope pr` run's report to its PR on GitHub (defaults to the latest run). Requires the PR to be open and unchanged; accepts `--dry-run`, `--force`, `--json`. |
 | `aeview resume <run-id>` | Re-run a run's non-`done` reviews against its frozen bundle, then re-merge. |
 | `aeview list` | Recent runs, newest first: id, time, scope, verdict, coverage. |
 | `aeview reviewers [name]` | List the reviewers visible here (walk-up), or show one's detail. |
