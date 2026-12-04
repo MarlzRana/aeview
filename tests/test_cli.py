@@ -687,16 +687,17 @@ def test_post_comments_progress_comment_lifecycle(
     assert calls[-2] == ("POST", "repos/o/r/pulls/7/reviews")
     assert calls[-1] == ("DELETE", "repos/o/r/issues/comments/9001")
     assert ("PATCH", "repos/o/r/issues/comments/9001") in calls[1:-2]
-    pr_post = _only_run().read_manifest().pr_post
-    assert pr_post is not None and pr_post.head_sha == "deadbeefcafe"
-    assert pr_post.review_url and pr_post.progress_comment_id is None
+    manifest = _only_run().read_manifest()
+    assert manifest.pr is not None and manifest.pr.head_sha == "deadbeefcafe"
+    assert manifest.pr_post is not None and manifest.pr_post.review_url
+    assert manifest.pr_post.progress_comment_id is None
 
 
 def test_pr_scope_without_post_comments_never_calls_the_github_api(
     aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
 ):
     # No progress comment, no sweep (even with a stale local run on this PR), no review: only
-    # --post-comments touches `gh api`; plain --scope pr just reads the diff via `gh pr`.
+    # --post-comments touches `gh api`; plain --scope pr reads diff + PR metadata via `gh pr`.
     _stale_pr_run("dead-run", 555)
     log = tmp_path / "gh.jsonl"
     monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
@@ -704,6 +705,11 @@ def test_pr_scope_without_post_comments_never_calls_the_github_api(
     result = CliRunner().invoke(app, ["run", "--scope", "pr", "--reviewers", "default"])
     assert result.exit_code == 1
     assert not log.exists()
+    live_runs = [d.name for d in runs_dir().iterdir() if d.is_dir() and d.name != "dead-run"]
+    assert len(live_runs) == 1
+    m = RunStore(live_runs[0]).read_manifest()
+    assert m.pr is not None and m.pr.head_sha == "deadbeefcafe" and m.pr.base_ref == "main"
+    assert m.pr_post is None and not m.invocation.post_comments
 
 
 def test_post_comments_progress_post_failure_aborts_before_the_run(
@@ -725,7 +731,7 @@ def test_post_comments_progress_post_failure_aborts_before_the_run(
 def _stale_pr_run(run_id: str, comment_id: int, *, number=7, live=False) -> None:
     import os
 
-    from aeview.schema import PrPost
+    from aeview.schema import PrPost, ReviewedPr
 
     store = RunStore.create(run_id)
     store.write_manifest(
@@ -733,15 +739,17 @@ def _stale_pr_run(run_id: str, comment_id: int, *, number=7, live=False) -> None
             run_id=run_id,
             created_at="2026-01-01T00:00:00.000000Z",
             overall="running" if live else "interrupted",
-            invocation=Invocation(reviewers=["default"], scope=ScopeSpec(type="pr")),
+            invocation=Invocation(
+                reviewers=["default"], scope=ScopeSpec(type="pr"), post_comments=True
+            ),
             roster=[],
             pid=os.getpid() if live else None,
-            pr_post=PrPost(
+            pr=ReviewedPr(
                 target=PrTarget(
                     number=number, url=f"https://github.com/o/r/pull/{number}", owner="o", repo="r"
-                ),
-                progress_comment_id=comment_id,
+                )
             ),
+            pr_post=PrPost(progress_comment_id=comment_id),
         )
     )
 
@@ -1026,9 +1034,10 @@ def test_post_comments_cmd_posts_historic_pr_run(
     assert "#### Reviewers" in body["body"]
     assert "| default | claude-code |" in body["body"]
 
-    after = store.read_manifest().pr_post
-    assert after is not None
-    assert after.review_url and after.review_attempted and not after.auto_post
+    after_manifest = store.read_manifest()
+    assert after_manifest.pr_post is not None
+    assert after_manifest.pr_post.review_url and after_manifest.pr_post.review_attempted
+    assert not after_manifest.invocation.post_comments
 
 
 def test_post_comments_cmd_defaults_to_latest_run_and_supports_json(
@@ -1114,15 +1123,84 @@ def test_post_comments_cmd_rejects_missing_report_and_error_verdict(
 
 
 def test_post_comments_cmd_rejects_missing_recorded_head_sha(
-    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
 ):
     store = _run_pr_without_posting(git_repo, monkeypatch)
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+
+    # Mid-fetch pin drop: manifest.pr keeps target/base_ref, but head_sha is None.
     manifest = store.read_manifest()
+    assert manifest.pr is not None
+    manifest.pr.head_sha = None
+    store.write_manifest(manifest)
+    res_unpinned = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert res_unpinned.exit_code == 2
+    assert "no recorded PR head commit" in res_unpinned.stderr
+    assert not log.exists()
+
+    # Legacy run without manifest.pr at all.
     manifest.pr = None
     store.write_manifest(manifest)
-    res = CliRunner().invoke(app, ["post-comments", store.run_id])
-    assert res.exit_code == 2
-    assert "no recorded PR head commit" in res.stderr
+    res_missing = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert res_missing.exit_code == 2
+    assert "no recorded PR head commit" in res_missing.stderr
+    assert not log.exists()
+
+
+def test_post_comments_cmd_rejects_unreadable_live_head_and_base(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", "")
+    res_head = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert res_head.exit_code == 2
+    assert "could not read the current head commit" in res_head.stderr
+    assert not log.exists()
+
+    monkeypatch.delenv("AEVIEW_GH_HEAD_SHA")
+    monkeypatch.setenv("AEVIEW_GH_BASE", "")
+    res_base = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert res_base.exit_code == 2
+    assert "could not read the current base branch" in res_base.stderr
+    assert not log.exists()
+
+
+def test_post_comments_cmd_targets_recorded_pr_not_current_branch(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # Even if the caller switched branches (so a bare `gh pr view` would resolve another PR),
+    # `post-comments` must query and post to the recorded PR URL from `manifest.pr`.
+    from aeview import cli
+    from aeview.schema import ReviewedPr
+
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    seen_values: list[str | None] = []
+
+    def fake_resolve(cwd, value, **kwargs):
+        seen_values.append(value)
+        if value == "https://github.com/o/r/pull/7":
+            return ReviewedPr(
+                target=PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r"),
+                head_sha="deadbeefcafe",
+                base_ref="main",
+            )
+        return ReviewedPr(
+            target=PrTarget(number=99, url="https://github.com/o/r/pull/99", owner="o", repo="r"),
+            head_sha="othercommit99",
+            base_ref="main",
+        )
+
+    monkeypatch.setattr(cli, "resolve_pr_state", fake_resolve)
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+    posted = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert posted.exit_code == 0
+    assert seen_values == ["https://github.com/o/r/pull/7"]
+    assert _gh_calls(log) == [("POST", "repos/o/r/pulls/7/reviews")]
 
 
 def test_post_comments_cmd_rejects_stale_pr_head(
@@ -1251,6 +1329,28 @@ def test_post_comments_cmd_dry_run_previews_without_mutating(
     assert not log.exists()
 
 
+def test_post_comments_cmd_dry_run_approval_note(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    stub_claude("approve")
+    monkeypatch.chdir(git_repo)
+    assert (
+        CliRunner().invoke(app, ["run", "--scope", "pr", "--reviewers", "default"]).exit_code == 0
+    )
+    store = _only_run()
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+
+    dry = CliRunner().invoke(app, ["post-comments", store.run_id, "--dry-run"])
+    assert dry.exit_code == 0
+    assert "0 (will post an approval note)" in dry.stdout
+    dry_json = CliRunner().invoke(app, ["post-comments", store.run_id, "--dry-run", "--json"])
+    assert dry_json.exit_code == 0
+    payload = json.loads(dry_json.stdout)
+    assert payload["dry_run"] is True and payload["inline"] == 0 and payload["in_body"] == 0
+    assert not log.exists()
+
+
 def test_post_comments_cmd_deletes_orphaned_progress_comment(
     aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
 ):
@@ -1376,11 +1476,8 @@ def test_post_comments_cmd_rereads_manifest_after_pr_state_check(
         res = real_resolve(cwd, value)
         m = store.read_manifest()
         m.pr_post = PrPost(
-            target=res.target,
-            head_sha=res.head_sha,
             review_attempted=True,
             review_url="https://github.com/o/r/pull/7#pullrequestreview-99",
-            auto_post=False,
         )
         store.write_manifest(m)
         return res
@@ -1408,3 +1505,57 @@ def test_post_comments_cmd_rereads_manifest_after_pr_state_check(
     assert r2.exit_code == 2 and "still running" in r2.stderr
     assert not log.exists()
     assert store.read_manifest().overall == "running"  # did not clobber the active resume
+
+
+def test_post_comments_cmd_concurrent_lock_prevents_double_post(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # Two concurrent invocations both pass `resolve_pr_state` at the same instant via a barrier;
+    # the per-run flock must ensure only one proceeds to `post_review`.
+    import threading
+    import time
+
+    import typer
+
+    from aeview import cli
+
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    real_resolve = cli.resolve_pr_state
+    real_post = cli.post_review
+    barrier = threading.Barrier(2, timeout=5)
+    post_count = 0
+    post_lock = threading.Lock()
+
+    def synced_resolve(cwd, value):
+        res = real_resolve(cwd, value)
+        barrier.wait()
+        return res
+
+    def slow_post(*args, **kwargs):
+        nonlocal post_count
+        with post_lock:
+            post_count += 1
+        time.sleep(0.15)
+        return real_post(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "resolve_pr_state", synced_resolve)
+    monkeypatch.setattr(cli, "post_review", slow_post)
+
+    codes: list[int] = []
+
+    def invoke() -> None:
+        try:
+            cli.post_comments_cmd(run_id=store.run_id, force=False, dry_run=False, json_out=False)
+            codes.append(0)
+        except typer.Exit as exc:
+            codes.append(exc.exit_code)
+
+    threads = [threading.Thread(target=invoke), threading.Thread(target=invoke)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert sorted(codes) == [0, 2]
+    assert post_count == 1
+    after = store.read_manifest()
+    assert after.overall == "done" and after.pr_post is not None and after.pr_post.review_url

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .process import run_sync
-from .schema import PrTarget, ScopeSpec
+from .schema import PrTarget, ReviewedPr, ScopeSpec
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's well-known empty tree object
 UNTRACKED_FILE_CAP = 24 * 1024  # bytes of diff emitted per untracked file
@@ -439,31 +439,10 @@ def _resolve_effective_pr(cwd: Path, value: str | None) -> ResolvedScope:
     return _result("effective-pr", base_ref, diff, [f"git diff {mb}"], commits)
 
 
-@dataclass(slots=True)
-class _PrSnapshot:
-    target: PrTarget | None
-    head_sha: str | None
-    base_ref: str | None
-
-
-def _pr_snapshot(cwd: Path, value: str | None) -> _PrSnapshot | None:
+def _pr_snapshot(cwd: Path, value: str | None) -> ReviewedPr | None:
     """Read PR identity, head SHA, and base branch in a single `gh pr view` call."""
     data = _pr_view_fields(cwd, value, ["number", "url", "baseRefName", "headRefOid"])
-    if data is None:
-        return None
-    number, url = data.get("number"), data.get("url")
-    target = (
-        PrTarget.from_url(number, url)
-        if isinstance(number, int) and not isinstance(number, bool) and isinstance(url, str) and url
-        else None
-    )
-    raw_head = data.get("headRefOid")
-    raw_base = data.get("baseRefName")
-    return _PrSnapshot(
-        target=target,
-        head_sha=raw_head if isinstance(raw_head, str) and raw_head else None,
-        base_ref=raw_base if isinstance(raw_base, str) and raw_base else None,
-    )
+    return ReviewedPr.from_gh_record(data) if data is not None else None
 
 
 def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedScope:
@@ -482,20 +461,19 @@ def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedSco
     if capture_head:
         # Short-circuit the post-diff read when the pre-diff snapshot failed or had no head SHA.
         after = _pr_snapshot(cwd, value) if before and before.head_sha else None
+        pr_target = (after.target if after else None) or (before.target if before else None)
         if (
             before is not None
             and after is not None
-            and before.head_sha
             and before.head_sha == after.head_sha
             and before.base_ref == after.base_ref
         ):
             head_sha = before.head_sha
-            pr_target = after.target or before.target
             base = before.base_ref
-        else:
-            pr_target = (after.target if after else None) or (before.target if before else None)
-            if before and (after is None or before.base_ref == after.base_ref):
-                base = before.base_ref
+        elif before is not None and (after is None or before.base_ref == after.base_ref):
+            base = before.base_ref
+        elif before is None and not value:
+            base = _pr_base(cwd)
     elif not value:
         base = _pr_base(cwd)
     # PR diff is fetched over the network; the read-only sandbox blocks re-fetching, so

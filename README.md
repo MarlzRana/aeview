@@ -180,10 +180,12 @@ error to pass it with any scope other than `pr`.
 
 Already ran `aeview run --scope pr` without `--post-comments`? Publish its merged report without
 re-running the panel using **`aeview post-comments [run-id]`** (defaults to the latest run; accepts
-`--dry-run`, `--json`, and `--force`). It requires a finished `--scope pr` run with a recorded PR
-head commit, verifies that the PR is still open and unchanged (same head commit and base branch),
-and refuses to double-post a run that was already posted or had an ambiguous post attempt unless
-`--force` is passed.
+`--dry-run`, `--json`, and `--force`). Every real `--scope pr` run waits briefly after a push for
+GitHub's PR head to catch up (printing a notice on stderr if local commits are unpushed or GitHub
+lags) and records the reviewed PR's head commit and base branch. `aeview post-comments` requires a
+finished `--scope pr` run with that pinned head commit, verifies that the PR is still open and
+unchanged (same head commit and base branch), and refuses to double-post a run that was already
+posted or had an ambiguous post attempt unless `--force` is passed.
 
 ## Reviewers
 

@@ -9,6 +9,8 @@ mid-write can never leave a half-written JSON that a reader would trust.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -241,6 +243,21 @@ class RunStore:
         return store
 
     # --- run.json (orchestrator-owned) ---
+    @contextlib.contextmanager
+    def lock(self) -> Iterator[None]:
+        """Acquire a non-blocking exclusive advisory lock (POSIX flock) on this run directory.
+
+        Raises BlockingIOError if another process (or thread) already holds the lock, or
+        FileNotFoundError if the run directory was deleted (never recreates a pruned run dir).
+        The lock file is intentionally left in place to avoid the flock-unlink inode race;
+        `prune_runs` removes it with the run directory."""
+        with open(self.dir / ".lock", "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
     def write_manifest(self, manifest: RunManifest) -> None:
         atomic_write_text(self.dir / "run.json", manifest.model_dump_json(indent=2))
 

@@ -373,11 +373,13 @@ def test_pr_scope_head_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monk
     # If the PR head differs before vs after the diff fetch, we can't prove which commit the diff
     # matches -> head_sha is None (posting then drops to a summary-only comment).
     from aeview import scope
+    from aeview.schema import PrTarget, ReviewedPr
 
+    target = PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r")
     snaps = iter(
         [
-            scope._PrSnapshot(target=None, head_sha="sha_before", base_ref="main"),
-            scope._PrSnapshot(target=None, head_sha="sha_after", base_ref="main"),
+            ReviewedPr(target=target, head_sha="sha_before", base_ref="main"),
+            ReviewedPr(target=target, head_sha="sha_after", base_ref="main"),
         ]
     )
     monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
@@ -389,17 +391,30 @@ def test_pr_scope_base_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monk
     # If the PR base branch is retargeted mid-fetch, the diff may belong to the old base even when
     # headRefOid is unchanged -> drop the pin so comments cannot anchor to a mismatched diff.
     from aeview import scope
+    from aeview.schema import PrTarget, ReviewedPr
 
+    target = PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r")
     snaps = iter(
         [
-            scope._PrSnapshot(target=None, head_sha="same_sha", base_ref="feat/parent"),
-            scope._PrSnapshot(target=None, head_sha="same_sha", base_ref="main"),
+            ReviewedPr(target=target, head_sha="same_sha", base_ref="feat/parent"),
+            ReviewedPr(target=target, head_sha="same_sha", base_ref="main"),
         ]
     )
     monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
     r = _resolve(git_repo, "pr", capture_head=True)
     assert r.head_sha is None
     assert r.spec.base is None
+
+
+def test_pr_scope_snapshot_failure_falls_back_to_pr_base(git_repo, stub_gh, monkeypatch):
+    # If the pre-diff snapshot fails transiently on a current-branch PR while `gh pr diff`
+    # succeeds, fall back to `_pr_base` so the prompt keeps the base-branch context.
+    from aeview import scope
+
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: None)
+    r = _resolve(git_repo, "pr", capture_head=True)
+    assert r.head_sha is None
+    assert r.spec.base == "main"
 
 
 # --- effective-pr (local remote + fetch) ----------------------------------------------

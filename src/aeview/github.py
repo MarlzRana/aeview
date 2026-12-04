@@ -38,7 +38,15 @@ from typing import Literal
 
 from .process import ProcResult, run_sync
 from .report import report_verdict_label
-from .schema import Location, MergedFinding, PrTarget, Report, ReviewResult, RosterEntry
+from .schema import (
+    Location,
+    MergedFinding,
+    PrTarget,
+    Report,
+    ReviewedPr,
+    ReviewResult,
+    RosterEntry,
+)
 
 # Each roster entry with its review result (None = not started), for the reviewers table.
 type RosterStatus = Sequence[tuple[RosterEntry, ReviewResult | None]]
@@ -94,22 +102,19 @@ class PostResult:
 # --- PR target & live state resolution ------------------------------------------------
 
 
-@dataclass(slots=True)
-class LivePrState:
-    """Open PR identity plus its current head SHA and base branch, read from GitHub."""
-
-    target: PrTarget
-    head_sha: str | None
-    base_ref: str | None
-
-
 def _pr_ref_label(value: str | None) -> str:
     if not value:
         return "an open PR for the current branch"
     return f"PR #{value}" if value.isdigit() else f"PR {value}"
 
 
-def resolve_pr_state(cwd: Path, value: str | None, *, for_flag: bool = False) -> LivePrState:
+def resolve_pr_state(
+    cwd: Path,
+    value: str | None,
+    *,
+    needed_by: str = "post-comments",
+    not_found_hint: str = "",
+) -> ReviewedPr:
     """Resolve an open PR and its live head/base refs. `value` is a PR number, PR URL, or None for
     the current branch's PR. Raises GitHubError if gh fails, no PR exists, or the PR isn't open."""
     args = ["gh", "pr", "view"]
@@ -117,19 +122,14 @@ def resolve_pr_state(cwd: Path, value: str | None, *, for_flag: bool = False) ->
         args.append(value)
     args += ["--json", "number,state,url,headRefOid,baseRefName"]
     res = run_sync(args, cwd=cwd, timeout=_GH_TIMEOUT_S)
-    label = "--post-comments" if for_flag else "post-comments"
     if res.returncode != 0:
         where = _pr_ref_label(value)
         detail = res.stderr.strip()
-        suffix = (
-            ". Open a PR first (e.g. `gh pr create`), or re-run without --post-comments."
-            if for_flag
-            else "."
-        )
+        hint = f" {not_found_hint}" if not_found_hint else ""
         raise GitHubError(
-            f"{label} needs {where}, but `gh pr view` found none"
+            f"{needed_by} needs {where}, but `gh pr view` found none"
             + (f" ({detail})" if detail else "")
-            + suffix
+            + f".{hint}"
         )
     try:
         data = json.loads(res.stdout)
@@ -140,27 +140,24 @@ def resolve_pr_state(cwd: Path, value: str | None, *, for_flag: bool = False) ->
     if data.get("state") != "OPEN":
         state = str(data.get("state", "unknown")).lower()
         raise GitHubError(
-            f"{label} only posts to an open PR, but PR #{data.get('number')} is {state}."
+            f"{needed_by} only posts to an open PR, but PR #{data.get('number')} is {state}."
         )
-    number, url = data.get("number"), data.get("url")
-    if not (
-        isinstance(number, int) and not isinstance(number, bool) and isinstance(url, str) and url
-    ):
+    parsed = ReviewedPr.from_gh_record(data)
+    if parsed is None:
         raise GitHubError("`gh pr view` returned an incomplete PR record (number/url).")
-    raw_head = data.get("headRefOid")
-    raw_base = data.get("baseRefName")
-    return LivePrState(
-        target=PrTarget.from_url(number, url),
-        head_sha=raw_head if isinstance(raw_head, str) and raw_head else None,
-        base_ref=raw_base if isinstance(raw_base, str) and raw_base else None,
-    )
+    return parsed
 
 
 def resolve_pr_target(cwd: Path, value: str | None) -> PrTarget:
     """Resolve the open PR to post to. `value` is the --scope pr value (a PR number, or None for the
     current branch's PR). Raises GitHubError if gh fails, no PR exists, or the PR isn't open — the
     run must not spend a whole fan-out only to discover there's nowhere to post."""
-    return resolve_pr_state(cwd, value, for_flag=True).target
+    return resolve_pr_state(
+        cwd,
+        value,
+        needed_by="--post-comments",
+        not_found_hint="Open a PR first (e.g. `gh pr create`), or re-run without --post-comments.",
+    ).target
 
 
 # --- diff line index (which lines can carry an inline comment) ------------------------

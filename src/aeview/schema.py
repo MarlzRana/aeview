@@ -259,6 +259,7 @@ class Invocation(BaseModel):
 
     reviewers: list[str]
     scope: ScopeSpec
+    post_comments: bool = False
 
 
 class RosterEntry(BaseModel):
@@ -311,9 +312,9 @@ class PrTarget(BaseModel):
 
 
 class ReviewedPr(BaseModel):
-    """The PR identity and reviewed state captured at run start for a `--scope pr` run. Recorded on
-    every real PR-scope run (not only `--post-comments`) so `aeview post-comments` can later post
-    a historic run only when the PR is still at the exact reviewed state."""
+    """The PR identity and state captured from `gh pr view`. Recorded on every real `--scope pr`
+    run as the single source of PR identity and reviewed head (shared by live `--post-comments`,
+    `resume`, and `aeview post-comments`)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -321,24 +322,39 @@ class ReviewedPr(BaseModel):
     head_sha: str | None = None
     base_ref: str | None = None
 
+    @classmethod
+    def from_gh_record(cls, data: Mapping[str, object]) -> ReviewedPr | None:
+        """Parse a `gh pr view --json number,url,headRefOid,baseRefName` record, or return None if
+        `number`/`url` are missing or invalid."""
+        number, url = data.get("number"), data.get("url")
+        if not (
+            isinstance(number, int)
+            and not isinstance(number, bool)
+            and isinstance(url, str)
+            and url
+        ):
+            return None
+        raw_head = data.get("headRefOid")
+        raw_base = data.get("baseRefName")
+        return cls(
+            target=PrTarget.from_url(number, url),
+            head_sha=raw_head if isinstance(raw_head, str) and raw_head else None,
+            base_ref=raw_base if isinstance(raw_base, str) and raw_base else None,
+        )
+
 
 class PrPost(BaseModel):
     """A run's GitHub posting state, in run.json so resume and `post-comments` avoid double-posting
-    and finish (or replace) the same progress comment. `review_attempted` is set *before* the review
-    POST and `review_url` once it succeeds: a timed-out POST (or a crash after GitHub accepted it)
-    may have created the review, so a resume or `post-comments` never re-posts after an attempt."""
+    and finish (or replace) the same progress comment. PR identity and reviewed head live solely on
+    `RunManifest.pr`. `review_attempted` is set *before* the review POST and `review_url` once it
+    succeeds: a timed-out POST (or a crash after GitHub accepted it) may have created the review,
+    so a resume or `post-comments` never re-posts after an attempt."""
 
     model_config = ConfigDict(extra="forbid")
 
-    target: PrTarget
-    head_sha: str | None = None
     progress_comment_id: int | None = None
     review_attempted: bool = False
     review_url: str | None = None
-    # True when created by `aeview run --post-comments` (so `resume` picks up the progress comment
-    # and auto-posts on completion); False when created manually by `aeview post-comments` on a run
-    # that was not started with `--post-comments`.
-    auto_post: bool = True
 
 
 class RunManifest(BaseModel):
