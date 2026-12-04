@@ -104,7 +104,7 @@ class LivePrState:
 
 
 def _pr_ref_label(value: str | None) -> str:
-    if value is None:
+    if not value:
         return "an open PR for the current branch"
     return f"PR #{value}" if value.isdigit() else f"PR {value}"
 

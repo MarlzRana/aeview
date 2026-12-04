@@ -468,6 +468,13 @@ def test_resolve_pr_state_not_found_formats_url_without_hash(tmp_path, stub_gh, 
     assert "without --post-comments" not in str(info.value)
 
 
+def test_resolve_pr_state_empty_value_formats_like_current_branch(tmp_path, stub_gh, monkeypatch):
+    # `--scope pr:` yields value="", which queries the current branch; the error message must match.
+    monkeypatch.setenv("AEVIEW_GH_NO_PR", "1")
+    with pytest.raises(GitHubError, match="an open PR for the current branch"):
+        resolve_pr_state(tmp_path, "", for_flag=True)
+
+
 # --- post_review ----------------------------------------------------------------------
 
 

@@ -1354,3 +1354,57 @@ def test_post_comments_cmd_marks_run_live_while_posting(
     assert CliRunner().invoke(app, ["post-comments", store.run_id, "--force"]).exit_code == 2
     after_fail = store.read_manifest()
     assert after_fail.overall == "done" and after_fail.finished_at == orig_finished
+
+
+def test_post_comments_cmd_rereads_manifest_after_pr_state_check(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # If another process posts (or resumes) the run while `gh pr view` is in flight, the fresh
+    # re-read before taking ownership must catch it instead of double-posting or clobbering.
+    import os
+
+    from aeview import cli
+    from aeview.schema import PrPost
+
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    real_resolve = cli.resolve_pr_state
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+
+    # Case 1: concurrent `post-comments` finishes while our `gh pr view` is in flight.
+    def race_posted(cwd, value):
+        res = real_resolve(cwd, value)
+        m = store.read_manifest()
+        m.pr_post = PrPost(
+            target=res.target,
+            head_sha=res.head_sha,
+            review_attempted=True,
+            review_url="https://github.com/o/r/pull/7#pullrequestreview-99",
+            auto_post=False,
+        )
+        store.write_manifest(m)
+        return res
+
+    monkeypatch.setattr(cli, "resolve_pr_state", race_posted)
+    r1 = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert r1.exit_code == 2 and "already posted" in r1.stderr
+    assert not log.exists()
+
+    # Case 2: concurrent `resume` starts while our `gh pr view` is in flight.
+    m = store.read_manifest()
+    m.pr_post = None
+    store.write_manifest(m)
+
+    def race_running(cwd, value):
+        res = real_resolve(cwd, value)
+        live = store.read_manifest()
+        live.overall = "running"
+        live.pid = os.getpid()
+        store.write_manifest(live)
+        return res
+
+    monkeypatch.setattr(cli, "resolve_pr_state", race_running)
+    r2 = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert r2.exit_code == 2 and "still running" in r2.stderr
+    assert not log.exists()
+    assert store.read_manifest().overall == "running"  # did not clobber the active resume

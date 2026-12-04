@@ -1097,6 +1097,35 @@ def _render_post_dry_run(
     )
 
 
+def _check_not_running_or_duplicate(rid: str, manifest: RunManifest, *, force: bool) -> None:
+    """Reject a live run or an already-posted/ambiguous run (unless `--force`). Called both before
+    the `gh pr view` network call (fail fast) and again on a fresh manifest read right before
+    taking ownership (closes the TOCTOU window across the network call)."""
+    if effective_overall(manifest) == "running":
+        typer.echo(
+            f"aeview: run '{rid}' is still running; wait for it to finish before posting",
+            err=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
+    existing_post = manifest.pr_post
+    if not force and existing_post is not None:
+        if existing_post.review_url is not None:
+            typer.echo(
+                f"aeview: run '{rid}' was already posted to PR #{existing_post.target.number} "
+                f"({existing_post.review_url}); pass --force to post again",
+                err=True,
+            )
+            raise typer.Exit(EXIT_ERROR)
+        if existing_post.review_attempted:
+            typer.echo(
+                f"aeview: an earlier attempt to post run '{rid}' to PR "
+                f"#{existing_post.target.number} may have succeeded — check the PR "
+                f"({existing_post.target.url}); pass --force to post anyway",
+                err=True,
+            )
+            raise typer.Exit(EXIT_ERROR)
+
+
 @app.command("post-comments")
 def post_comments_cmd(
     run_id: Annotated[
@@ -1121,12 +1150,7 @@ def post_comments_cmd(
     """Post a finished `--scope pr` run's report onto its PR on GitHub (if the PR is unchanged)."""
     rid, manifest = _load_manifest_or_exit(run_id)
     store = RunStore(rid)
-    if effective_overall(manifest) == "running":
-        typer.echo(
-            f"aeview: run '{rid}' is still running; wait for it to finish before posting",
-            err=True,
-        )
-        raise typer.Exit(EXIT_ERROR)
+    _check_not_running_or_duplicate(rid, manifest, force=force)
     if manifest.invocation.scope.type != "pr":
         typer.echo(
             f"aeview: post-comments only works for runs with --scope pr, "
@@ -1158,24 +1182,6 @@ def post_comments_cmd(
             err=True,
         )
         raise typer.Exit(EXIT_ERROR)
-
-    existing_post = manifest.pr_post
-    if not force and existing_post is not None:
-        if existing_post.review_url is not None:
-            typer.echo(
-                f"aeview: run '{rid}' was already posted to PR #{existing_post.target.number} "
-                f"({existing_post.review_url}); pass --force to post again",
-                err=True,
-            )
-            raise typer.Exit(EXIT_ERROR)
-        if existing_post.review_attempted:
-            typer.echo(
-                f"aeview: an earlier attempt to post run '{rid}' to PR "
-                f"#{existing_post.target.number} may have succeeded — check the PR "
-                f"({existing_post.target.url}); pass --force to post anyway",
-                err=True,
-            )
-            raise typer.Exit(EXIT_ERROR)
 
     try:
         diff = store.read_bundle_diff()
@@ -1225,9 +1231,9 @@ def post_comments_cmd(
             )
             raise typer.Exit(EXIT_ERROR)
 
-    reviews = {r.id: r for r in store.read_reviews()}
-    roster = roster_status(manifest.roster, reviews)
     if dry_run:
+        reviews = {r.id: r for r in store.read_reviews()}
+        roster = roster_status(manifest.roster, reviews)
         built = build_review(report, rid, diff, recorded_pr.head_sha, roster=roster)
         if json_out:
             typer.echo(
@@ -1255,6 +1261,29 @@ def post_comments_cmd(
             )
         raise typer.Exit(EXIT_APPROVE)
 
+    # Re-read the manifest and report after the `gh pr view` network call (as prune/sweep/reconcile
+    # do): another process may have resumed, posted, swept, or pruned this run while `gh` ran.
+    try:
+        manifest = store.read_manifest()
+        report = store.read_report()
+    except (OSError, ValueError) as exc:
+        typer.echo(
+            f"aeview: run '{rid}' changed or vanished while checking PR state: {exc}",
+            err=True,
+        )
+        raise typer.Exit(EXIT_ERROR) from exc
+    manifest.run_id = rid
+    _check_not_running_or_duplicate(rid, manifest, force=force)
+    if report_verdict_label(report) == "error":
+        typer.echo(
+            "aeview: not posting to the PR — no reviews contributed (nothing to review)",
+            err=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
+    reviews = {r.id: r for r in store.read_reviews()}
+    roster = roster_status(manifest.roster, reviews)
+
+    existing_post = manifest.pr_post
     prev_overall = manifest.overall
     prev_finished_at = manifest.finished_at
     created_post = existing_post is None
