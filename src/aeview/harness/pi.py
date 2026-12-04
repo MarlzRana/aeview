@@ -14,11 +14,9 @@ via `harnessSettings.pi` (`onlySandboxAllowedDomains` replaces; otherwise
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import shutil
-import signal
 from collections.abc import Callable
 from pathlib import Path
 from shutil import which
@@ -39,6 +37,7 @@ from .base import (
 )
 from .eventlog import EventLogWriter
 from .prompt_schema import MAX_ATTEMPTS, RETRY_SUFFIX, embed_schema, extract_json
+from .subproc import communicate_jsonl
 
 # pi thinking levels from its CLI (`--thinking`); "default"/None leaves the flag unset.
 _THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
@@ -255,46 +254,16 @@ class PiAdapter:
         # Unix socket EINVAL's under a deep path (sandbox-exec). Reviewer scratch is set on
         # the inner `env TMPDIR=pi-tmp pi …` argv instead.
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(cwd),
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-        except FileNotFoundError as exc:
-            raise AdapterError(f"pi binary not found: {exc}", transient=False) from exc
-        except OSError as exc:
-            raise AdapterError(f"pi failed to start: {exc}", transient=False) from exc
-
-        assert proc.stdin is not None
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-        try:
-            # Feed stdin concurrently with the readers. An inline review prompt can exceed the
-            # pipe buffer (~64KB); if we drain first, a child that already wrote session-start
-            # JSONL deadlocks until the outer timeout. communicate() does the same gather.
-            events, stderr, _ = await asyncio.gather(
-                _read_jsonl(proc.stdout, writer),
-                proc.stderr.read(),
-                _feed_stdin(proc.stdin, prompt),
-            )
-            returncode = await proc.wait()
-        except Exception as exc:  # noqa: BLE001 - normalize unexpected failures to AdapterError
-            # CancelledError is a BaseException and is handled in the finally via _kill.
-            detail = str(exc)
-            raise AdapterError(
-                f"pi run failed: {detail}", transient=looks_transient(detail)
-            ) from exc
-        finally:
-            # Reap on timeout, cancel (Ctrl-C), AdapterError, or any other unwind. _kill is a
-            # no-op if the process already exited.
-            await _kill(proc)
-
-        stderr_text = stderr.decode("utf-8", errors="replace")
+        events: list[dict] = []
+        returncode, stderr_text = await communicate_jsonl(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin_text=prompt,
+            writer=writer,
+            on_event=events.append,
+            label=self.name,
+        )
         if returncode != 0:
             detail = stderr_text.strip() or f"exit {returncode}"
             raise AdapterError(
@@ -421,83 +390,6 @@ class PiAdapter:
                 f"pi thinking '{thinking}' invalid; use one of {sorted(_THINKING_LEVELS)}"
             )
         return thinking
-
-
-async def _feed_stdin(stdin: asyncio.StreamWriter, prompt: str) -> None:
-    # BrokenPipe / ConnectionReset: the child already exited (auth fail, unknown model).
-    # Swallow them the way Process.communicate does so gather still returns stdout/stderr
-    # and we classify the real exit, not a pipe error.
-    try:
-        stdin.write(prompt.encode("utf-8"))
-        await stdin.drain()
-        stdin.close()
-        await stdin.wait_closed()
-    except BrokenPipeError, ConnectionResetError:
-        return
-
-
-async def _kill(proc: asyncio.subprocess.Process) -> None:
-    # Spawned with start_new_session=True so the srt/env/pi tree is one process group.
-    # srt only forwards SIGINT/SIGTERM (and runs mux cleanup on those). SIGKILL the
-    # parent alone orphans descendants — signal the group. After TERM, always wait the
-    # grace (shielded) so a cancelled timeout/Ctrl-C cannot skip it; then KILL the group.
-    if proc.returncode is not None:
-        return
-    pid = proc.pid
-    if pid is None:
-        return
-    _signal_group(pid, signal.SIGTERM)
-    with contextlib.suppress(TimeoutError, asyncio.CancelledError):
-        await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2.0)
-    if proc.returncode is None:
-        _signal_group(pid, signal.SIGKILL)
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.shield(proc.wait())
-
-
-def _signal_group(pid: int, sig: signal.Signals) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pid, sig)
-
-
-async def _read_jsonl(stream: asyncio.StreamReader, writer: EventLogWriter) -> list[dict]:
-    """Read stdout as JSONL, tee each object to the live event log, return the parsed events.
-
-    Split on `\\n` only (pi's JSON/RPC framing). A non-JSON line is teed as a raw string so a
-    diagnostic still lands in review.log rather than aborting the parse.
-    """
-    events: list[dict] = []
-    buf = b""
-    while True:
-        chunk = await stream.read(65536)
-        if not chunk:
-            break
-        buf += chunk
-        while True:
-            nl = buf.find(b"\n")
-            if nl == -1:
-                break
-            line, buf = buf[:nl], buf[nl + 1 :]
-            if line.endswith(b"\r"):
-                line = line[:-1]
-            _consume_line(line, events, writer)
-    if buf:
-        _consume_line(buf, events, writer)
-    return events
-
-
-def _consume_line(line: bytes, events: list[dict], writer: EventLogWriter) -> None:
-    text = line.decode("utf-8", errors="replace").strip()
-    if not text:
-        return
-    try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
-        writer.append({"type": "aeview.non_json", "line": text})
-        return
-    writer.append(obj)
-    if isinstance(obj, dict):
-        events.append(obj)
 
 
 def _last_assistant_message(events: list[dict]) -> dict | None:

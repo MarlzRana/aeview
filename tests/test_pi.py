@@ -115,8 +115,9 @@ def spawn(monkeypatch):
         return queue.pop(0)
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
-    # Don't require real binaries on PATH for run tests.
+    # Don't require real binaries on PATH or signal real OS PIDs for run tests.
     monkeypatch.setattr("aeview.harness.pi.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr("aeview.harness.subproc.signal_group", lambda _pid, _sig: False)
     return calls, queue
 
 
@@ -302,13 +303,7 @@ async def test_seeded_settings_drop_packages(spawn, aeview_home, tmp_path, monke
 async def test_srt_settings_honor_extra_and_only(spawn, aeview_home, tmp_path):
     aeview_home.mkdir(parents=True, exist_ok=True)
     (aeview_home / "settings.json").write_text(
-        json.dumps(
-            {
-                "harnessSettings": {
-                    "pi": {"extraSandboxAllowedDomains": ["proxy.internal"]}
-                }
-            }
-        )
+        json.dumps({"harnessSettings": {"pi": {"extraSandboxAllowedDomains": ["proxy.internal"]}}})
     )
     _, queue = spawn
     queue.append(_ok_proc())
@@ -328,9 +323,10 @@ async def test_srt_settings_honor_extra_and_only(spawn, aeview_home, tmp_path):
     log2 = tmp_path / "inst2" / "review.log"
     log2.parent.mkdir()
     await PiAdapter().run("p", "xai/grok-4.6", tmp_path, log2)
-    assert json.loads((log2.parent / "srt-settings.json").read_text())["network"][
-        "allowedDomains"
-    ] == []
+    assert (
+        json.loads((log2.parent / "srt-settings.json").read_text())["network"]["allowedDomains"]
+        == []
+    )
 
 
 async def test_wipe_only_this_review_session(spawn, aeview_home, tmp_path):
@@ -496,7 +492,7 @@ async def test_stdin_is_fed_concurrently_with_stdout(spawn, aeview_home, tmp_pat
 
 
 async def test_cancel_reaps_the_child(monkeypatch, aeview_home, tmp_path):
-    from aeview.harness import pi as pi_mod
+    from aeview.harness import subproc
 
     started = asyncio.Event()
     seen: list = []
@@ -518,13 +514,17 @@ async def test_cancel_reaps_the_child(monkeypatch, aeview_home, tmp_path):
         return hang
 
     def fake_signal(pid, sig):
+        del pid
+        if sig == 0:
+            return hang is not None and hang.returncode is None
         seen.append(sig)
         if hang is not None:
             hang.returncode = -sig
+        return True
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", hang_exec)
     monkeypatch.setattr("aeview.harness.pi.which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(pi_mod, "_signal_group", fake_signal)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     task = asyncio.create_task(PiAdapter().run("p", "xai/grok-4.6", tmp_path, log))
@@ -555,60 +555,73 @@ async def test_seeded_auth_is_readonly_and_not_written_back(
 
 
 async def test_kill_sends_term_before_kill(monkeypatch):
-    from aeview.harness import pi as pi_mod
-    from aeview.harness.pi import _kill
+    from aeview.harness import subproc
+    from aeview.harness.subproc import kill_group
 
     seen: list = []
 
     def fake_signal(pid, sig):
+        del pid
+        if sig == 0:
+            return proc.returncode is None
         seen.append(sig)
         if sig == signal.SIGTERM:
             proc.returncode = -15
+        return True
 
     proc = _FakeProc(b"", returncode=None)
     proc.pid = 4242
-    monkeypatch.setattr(pi_mod, "_signal_group", fake_signal)
-    await _kill(proc)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    await kill_group(proc)  # type: ignore[arg-type]
     assert seen == [signal.SIGTERM]
 
 
 async def test_kill_escalates_to_sigkill_when_term_is_ignored(monkeypatch):
-    from aeview.harness import pi as pi_mod
-    from aeview.harness.pi import _kill
+    from aeview.harness import subproc
+    from aeview.harness.subproc import kill_group
 
     seen: list = []
 
     def fake_signal(pid, sig):
+        del pid
+        if sig == 0:
+            return signal.SIGKILL not in seen
         seen.append(sig)
+        return True
 
     async def expire(_awaitable, timeout=None):
         raise TimeoutError
 
     proc = _FakeProc(b"", returncode=None)
     proc.pid = 4242
-    monkeypatch.setattr(pi_mod, "_signal_group", fake_signal)
-    monkeypatch.setattr(pi_mod.asyncio, "wait_for", expire)
-    await _kill(proc)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    monkeypatch.setattr(subproc.asyncio, "wait_for", expire)
+    await kill_group(proc, grace=0.01)  # type: ignore[arg-type]
     assert seen == [signal.SIGTERM, signal.SIGKILL]
 
 
 async def test_kill_escalates_on_cancelled_wait(monkeypatch):
-    from aeview.harness import pi as pi_mod
-    from aeview.harness.pi import _kill
+    from aeview.harness import subproc
+    from aeview.harness.subproc import kill_group
 
     seen: list = []
 
     def fake_signal(pid, sig):
+        del pid
+        if sig == 0:
+            return signal.SIGKILL not in seen
         seen.append(sig)
+        return True
 
     async def cancelled(_awaitable, timeout=None):
         raise asyncio.CancelledError
 
     proc = _FakeProc(b"", returncode=None)
     proc.pid = 4242
-    monkeypatch.setattr(pi_mod, "_signal_group", fake_signal)
-    monkeypatch.setattr(pi_mod.asyncio, "wait_for", cancelled)
-    await _kill(proc)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    monkeypatch.setattr(subproc.asyncio, "wait_for", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await kill_group(proc)  # type: ignore[arg-type]
     assert seen == [signal.SIGTERM, signal.SIGKILL]
 
 
@@ -626,6 +639,7 @@ async def test_timeout_is_fail_fast(monkeypatch, aeview_home, tmp_path):
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", hang_exec)
     monkeypatch.setattr("aeview.harness.pi.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr("aeview.harness.subproc.signal_group", lambda _pid, _sig: False)
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError, match="timed out") as ei:
@@ -764,9 +778,7 @@ async def test_broken_pipe_on_stdin_surfaces_child_exit(spawn, aeview_home, tmp_
     assert ei.value.transient is True
 
 
-async def test_jsonl_reassembles_across_reads_and_eof_without_newline(
-    spawn, aeview_home, tmp_path
-):
+async def test_jsonl_reassembles_across_reads_and_eof_without_newline(spawn, aeview_home, tmp_path):
     payload = _jsonl(_message_end(json.dumps(_REVIEW))).rstrip(b"\n")  # no trailing newline
     chunks = [payload[i : i + 7] for i in range(0, len(payload), 7)]
 
@@ -858,9 +870,7 @@ def test_preflight_warns_when_both_present(monkeypatch):
 
 def test_preflight_warns_when_version_fails(monkeypatch):
     monkeypatch.setattr("aeview.harness.pi.which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(
-        "aeview.harness.pi.run_sync", lambda *a, **k: ProcResult(1, "", "boom")
-    )
+    monkeypatch.setattr("aeview.harness.pi.run_sync", lambda *a, **k: ProcResult(1, "", "boom"))
     pf = PiAdapter().preflight()
     assert pf.status == "warn"
     assert "could not run --version" in pf.detail
