@@ -9,6 +9,8 @@ mid-write can never leave a half-written JSON that a reader would trust.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -23,6 +25,15 @@ from .schema import DedupResult, PooledFinding, Report, ReviewResult, RunManifes
 
 # A run is non-terminal only while 'running'; every other state is final.
 _NON_TERMINAL: RunState = "running"
+
+
+class RunLockedError(Exception):
+    """Raised when another process already holds a run directory's exclusive lock."""
+
+
+class RunGoneError(Exception):
+    """Raised when a run directory cannot be locked because it disappeared (e.g. pruned)."""
+
 
 # Microsecond resolution so back-to-back/parallel runs get distinct, correctly-orderable stamps
 # (a whole-second stamp made same-second runs tie, leaving `latest`/prune to an arbitrary
@@ -241,6 +252,29 @@ class RunStore:
         return store
 
     # --- run.json (orchestrator-owned) ---
+    @contextlib.contextmanager
+    def lock(self) -> Iterator[None]:
+        """Acquire a non-blocking exclusive advisory lock (POSIX flock) on this run directory.
+
+        Raises RunLockedError if another process (or thread) already holds the lock, or
+        RunGoneError if the run directory was deleted (never recreates a pruned run dir). The
+        lock file is intentionally left in place to avoid the flock-unlink inode race;
+        `prune_runs` removes it with the run directory. Errors raised inside the `with` body
+        propagate unchanged."""
+        with contextlib.ExitStack() as stack:
+            try:
+                fh = stack.enter_context((self.dir / ".lock").open("a+"))
+            except FileNotFoundError as exc:
+                raise RunGoneError(f"run '{self.run_id}' disappeared") from exc
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RunLockedError(
+                    f"run '{self.run_id}' is already being modified by another process"
+                ) from exc
+            stack.callback(fcntl.flock, fh.fileno(), fcntl.LOCK_UN)
+            yield
+
     def write_manifest(self, manifest: RunManifest) -> None:
         atomic_write_text(self.dir / "run.json", manifest.model_dump_json(indent=2))
 

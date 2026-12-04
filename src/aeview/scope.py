@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .process import run_sync
-from .schema import ScopeSpec
+from .schema import PrTarget, ReviewedPr, ScopeSpec
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's well-known empty tree object
 UNTRACKED_FILE_CAP = 24 * 1024  # bytes of diff emitted per untracked file
@@ -66,6 +66,9 @@ class ResolvedScope:
     # For pr scope: the head commit the diff was taken against, captured with the diff so a review
     # posted later anchors its comments to the *reviewed* commit — not a commit pushed afterwards.
     head_sha: str | None = None
+    # For pr scope: the reviewed PR identity (number, url, owner, repo), persisted in run.json so
+    # `aeview post-comments` can target the exact PR later without guessing from the current branch.
+    pr_target: PrTarget | None = None
     # A user-facing heads-up about what was (not) reviewed, surfaced on stderr by the caller.
     notice: str | None = None
 
@@ -385,6 +388,7 @@ def _result(
     inspect: list[str],
     commits: str = "",
     head_sha: str | None = None,
+    pr_target: PrTarget | None = None,
     notice: str | None = None,
 ) -> ResolvedScope:
     return ResolvedScope(
@@ -394,6 +398,7 @@ def _result(
         inspect=inspect,
         commits=commits,
         head_sha=head_sha,
+        pr_target=pr_target,
         notice=notice,
     )
 
@@ -434,26 +439,53 @@ def _resolve_effective_pr(cwd: Path, value: str | None) -> ResolvedScope:
     return _result("effective-pr", base_ref, diff, [f"git diff {mb}"], commits)
 
 
+def _pr_snapshot(cwd: Path, value: str | None) -> ReviewedPr | None:
+    """Read PR identity, head SHA, and base branch in a single `gh pr view` call."""
+    data = _pr_view_fields(cwd, value, ["number", "url", "baseRefName", "headRefOid"])
+    return ReviewedPr.from_gh_record(data) if data is not None else None
+
+
+def _bracketed_base(before: ReviewedPr | None, after: ReviewedPr | None) -> str | None:
+    """Return the PR base branch when consistent across the diff fetch, else None."""
+    if before is None:
+        return None
+    if after is not None and before.base_ref != after.base_ref:
+        return None
+    return before.base_ref
+
+
 def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedScope:
-    # capture_head is set only when the caller will post comments. Then we bracket the diff fetch
-    # with head reads: if the head is identical before and after, it's the exact commit `gh pr diff`
-    # was computed against, so comments can anchor to the reviewed commit (later pushes are marked
-    # outdated, never re-anchored). If a push lands mid-fetch (head moved), leave head_sha None so
-    # posting drops to a summary-only comment. This closes the diff/SHA race. When not posting we
-    # skip both head reads — a plain `--scope pr` review shouldn't pay for a SHA it won't use.
+    # capture_head is set on every real `aeview run --scope pr` (skipped on dry-run and direct
+    # calls without capture). We bracket the diff fetch with two PR snapshots: if both headRefOid
+    # and baseRefName are identical before and after, the diff matches that exact PR state so
+    # comments (now or later via `aeview post-comments`) anchor safely. If either moves mid-fetch
+    # (a push or base-branch retarget), leave head_sha None so nothing anchors to a mismatched diff.
     notice = _await_push_and_notice(cwd, value) if capture_head else None
-    head_before = _pr_head(cwd, value) if capture_head else None
+    before = _pr_snapshot(cwd, value) if capture_head else None
     args = ["pr", "diff"] + ([value] if value else [])
     diff = _gh(args, cwd)
-    # Pin the head only if the pre-diff read succeeded and the post-diff read still matches it. The
-    # `head_before and` guard short-circuits the second read when capture is off / the first failed.
-    head_sha = None
-    if head_before and head_before == _pr_head(cwd, value):
-        head_sha = head_before
-    base = _pr_base(cwd) if not value else None
+    head_sha: str | None = None
+    pr_target: PrTarget | None = None
+    base: str | None = None
+    if capture_head:
+        # Short-circuit the post-diff read when the pre-diff snapshot failed or had no head SHA.
+        after = _pr_snapshot(cwd, value) if before and before.head_sha else None
+        if after is not None:
+            pr_target = after.target
+        elif before is not None:
+            pr_target = before.target
+        stable = (
+            before is not None
+            and after is not None
+            and (before.head_sha, before.base_ref) == (after.head_sha, after.base_ref)
+        )
+        head_sha = before.head_sha if stable and before is not None else None
+        base = _bracketed_base(before, after)
+    if base is None and before is None and not value:
+        base = _pr_base(cwd)
     # PR diff is fetched over the network; the read-only sandbox blocks re-fetching, so
     # self-collect must read the frozen diff file rather than re-run gh -> no inspect cmd.
-    return _result("pr", base, diff, [], head_sha=head_sha, notice=notice)
+    return _result("pr", base, diff, [], head_sha=head_sha, pr_target=pr_target, notice=notice)
 
 
 def _await_push_and_notice(cwd: Path, value: str | None) -> str | None:

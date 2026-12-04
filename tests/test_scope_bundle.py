@@ -353,21 +353,71 @@ def test_pr_scope_uses_gh_diff(git_repo, stub_gh):
 
 
 def test_pr_scope_captures_head_for_posting(git_repo, stub_gh):
-    # With capture_head (set when --post-comments), the head the diff was taken against is pinned so
-    # posted comments anchor to it. The stub reports a stable head before + after the diff.
+    # With capture_head, the head, PR target, and base branch are pinned so posted comments (now
+    # or later via `aeview post-comments`) anchor to the reviewed commit and detect PR drift.
     r = _resolve(git_repo, "pr", capture_head=True)
     assert r.head_sha == "deadbeefcafe"
+    assert r.spec.base == "main"
+    assert r.pr_target is not None
+    assert (r.pr_target.number, r.pr_target.owner, r.pr_target.repo) == (7, "o", "r")
+
+
+def test_pr_scope_captures_target_and_base_with_explicit_pr_number(git_repo, stub_gh):
+    r = _resolve(git_repo, "pr", "7", capture_head=True)
+    assert r.head_sha == "deadbeefcafe"
+    assert r.spec.base == "main"
+    assert r.pr_target is not None and r.pr_target.number == 7
 
 
 def test_pr_scope_head_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monkeypatch):
     # If the PR head differs before vs after the diff fetch, we can't prove which commit the diff
     # matches -> head_sha is None (posting then drops to a summary-only comment).
     from aeview import scope
+    from aeview.schema import PrTarget, ReviewedPr
 
-    heads = iter(["sha_before", "sha_after"])
-    monkeypatch.setattr(scope, "_pr_head", lambda cwd, value: next(heads))
+    target = PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r")
+    snaps = iter(
+        [
+            ReviewedPr(target=target, head_sha="sha_before", base_ref="main"),
+            ReviewedPr(target=target, head_sha="sha_after", base_ref="main"),
+        ]
+    )
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
     r = _resolve(git_repo, "pr", capture_head=True)
     assert r.head_sha is None
+    assert r.spec.base == "main"
+    assert r.pr_target == target
+
+
+def test_pr_scope_base_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monkeypatch):
+    # If the PR base branch is retargeted mid-fetch, the diff may belong to the old base even when
+    # headRefOid is unchanged -> drop the pin so comments cannot anchor to a mismatched diff.
+    from aeview import scope
+    from aeview.schema import PrTarget, ReviewedPr
+
+    target = PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r")
+    snaps = iter(
+        [
+            ReviewedPr(target=target, head_sha="same_sha", base_ref="feat/parent"),
+            ReviewedPr(target=target, head_sha="same_sha", base_ref="main"),
+        ]
+    )
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
+    r = _resolve(git_repo, "pr", capture_head=True)
+    assert r.head_sha is None
+    assert r.pr_target == target
+    assert r.spec.base is None
+
+
+def test_pr_scope_snapshot_failure_falls_back_to_pr_base(git_repo, stub_gh, monkeypatch):
+    # If the pre-diff snapshot fails transiently on a current-branch PR while `gh pr diff`
+    # succeeds, fall back to `_pr_base` so the prompt keeps the base-branch context.
+    from aeview import scope
+
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: None)
+    r = _resolve(git_repo, "pr", capture_head=True)
+    assert r.head_sha is None
+    assert r.spec.base == "main"
 
 
 # --- effective-pr (local remote + fetch) ----------------------------------------------
@@ -463,6 +513,7 @@ def pushed_pr(git_repo, tmp_path, monkeypatch):
             "number": state["current"]
             if value is None and names == ["number"]
             else state["number"],
+            "url": f"https://github.com/o/r/pull/{state['number']}",
             "headRefName": state["branch"],
             "baseRefName": "main",
         }
@@ -536,7 +587,10 @@ def test_pr_scope_stalled_gh_cannot_outlast_the_wait(pushed_pr, stub_gh, monkeyp
     def stall_on_first_poll(cwd, value, timeout=30.0):
         calls["n"] += 1
         pushed_pr.state["stall"] = calls["n"] == 1  # this poll stalls for its whole budget
-        return real_head(cwd, value, timeout)
+        try:
+            return real_head(cwd, value, timeout)
+        finally:
+            pushed_pr.state["stall"] = False
 
     monkeypatch.setattr(scope, "_pr_head", stall_on_first_poll)
     started = time.monotonic()
@@ -642,14 +696,17 @@ def test_pr_scope_head_moving_mid_fetch_still_drops_the_pin(pushed_pr, stub_gh, 
     from aeview import scope
 
     pushed_pr.state["lag"] = 2  # settle read + first poll stale; the poll after that converges
-    real_head = scope._pr_head
+    real_snap = scope._pr_snapshot
     calls = {"n": 0}
 
-    def moves_during_the_bracket(cwd, value, timeout=30.0):
+    def moves_during_the_bracket(cwd, value):
         calls["n"] += 1
-        return "f" * 40 if calls["n"] == 3 else real_head(cwd, value, timeout)
+        snap = real_snap(cwd, value)
+        if snap is not None and calls["n"] == 1:
+            snap.head_sha = "f" * 40
+        return snap
 
-    monkeypatch.setattr(scope, "_pr_head", moves_during_the_bracket)
+    monkeypatch.setattr(scope, "_pr_snapshot", moves_during_the_bracket)
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
     assert r.head_sha is None
 

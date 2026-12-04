@@ -1,7 +1,8 @@
 """Post a merged Report onto a GitHub pull request as a single review.
 
-Only `aeview run --scope pr --post-comments` reaches here. We post ONE GitHub PR review per run
-(`event=COMMENT` — it never approves or requests changes, so it can never gate a merge), carrying:
+Reached from `aeview run --scope pr --post-comments` and `aeview post-comments [run-id]`. We post
+ONE GitHub PR review per run (`event=COMMENT` — it never approves or requests changes, so it can
+never gate a merge), carrying:
   - a summary body (verdict + summary + coverage + any findings that couldn't be anchored), and
   - one inline comment per finding, anchored to its file/line in the PR diff.
 
@@ -37,7 +38,15 @@ from typing import Literal
 
 from .process import ProcResult, run_sync
 from .report import report_verdict_label
-from .schema import Location, MergedFinding, PrTarget, Report, ReviewResult, RosterEntry
+from .schema import (
+    Location,
+    MergedFinding,
+    PrTarget,
+    Report,
+    ReviewedPr,
+    ReviewResult,
+    RosterEntry,
+)
 
 # Each roster entry with its review result (None = not started), for the reviewers table.
 type RosterStatus = Sequence[tuple[RosterEntry, ReviewResult | None]]
@@ -64,9 +73,6 @@ _FIELD_CAP = 1500
 # `@` before a word char is a GitHub mention — a zero-width space defuses it (finding text is model
 # output from an untrusted diff, posted under the user's account; it must not ping people).
 _MENTION = re.compile(r"@(?=[A-Za-z0-9])")
-# The PR's own repo, parsed from its html_url (fork-safe: `gh api {owner}/{repo}` would resolve the
-# local fork, not the upstream the PR lives on). Falls back to gh's placeholders if unparsed.
-_PR_URL = re.compile(r"://[^/]+/([^/]+)/([^/]+)/pull/\d+")
 # A 4xx from `gh api` means the request was rejected and the review was NOT created (safe to salvage
 # via a comment). `gh` prints the status like "(HTTP 422)" on stderr; anything else is ambiguous.
 _CLIENT_REJECTION = re.compile(r"HTTP 4\d\d")
@@ -93,43 +99,65 @@ class PostResult:
     fallback_reason: str | None = None
 
 
-# --- PR target resolution -------------------------------------------------------------
+# --- PR target & live state resolution ------------------------------------------------
+
+
+def _pr_ref_label(value: str | None) -> str:
+    if not value:
+        return "an open PR for the current branch"
+    return f"PR #{value}" if value.isdigit() else f"PR {value}"
+
+
+def resolve_pr_state(
+    cwd: Path,
+    value: str | None,
+    *,
+    needed_by: str = "post-comments",
+    not_found_hint: str = "",
+) -> ReviewedPr:
+    """Resolve an open PR and its live head/base refs. `value` is a PR number, PR URL, or None for
+    the current branch's PR. Raises GitHubError if gh fails, no PR exists, or the PR isn't open."""
+    args = ["gh", "pr", "view"]
+    if value:
+        args.append(value)
+    args += ["--json", "number,state,url,headRefOid,baseRefName"]
+    res = run_sync(args, cwd=cwd, timeout=_GH_TIMEOUT_S)
+    if res.returncode != 0:
+        where = _pr_ref_label(value)
+        detail = res.stderr.strip()
+        hint = f" {not_found_hint}" if not_found_hint else ""
+        raise GitHubError(
+            f"{needed_by} needs {where}, but `gh pr view` found none"
+            + (f" ({detail})" if detail else "")
+            + f".{hint}"
+        )
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise GitHubError(f"could not parse `gh pr view` output: {exc}") from exc
+    if not isinstance(data, dict):
+        raise GitHubError("`gh pr view` returned an unexpected PR record.")
+    if data.get("state") != "OPEN":
+        state = str(data.get("state", "unknown")).lower()
+        raise GitHubError(
+            f"{needed_by} only posts to an open PR, but PR #{data.get('number')} is {state}."
+        )
+    parsed = ReviewedPr.from_gh_record(data)
+    if parsed is None:
+        raise GitHubError("`gh pr view` returned an incomplete PR record (number/url).")
+    return parsed
 
 
 def resolve_pr_target(cwd: Path, value: str | None) -> PrTarget:
     """Resolve the open PR to post to. `value` is the --scope pr value (a PR number, or None for the
     current branch's PR). Raises GitHubError if gh fails, no PR exists, or the PR isn't open — the
     run must not spend a whole fan-out only to discover there's nowhere to post."""
-    args = ["gh", "pr", "view"]
-    if value:
-        args.append(value)
-    args += ["--json", "number,state,url"]
-    res = run_sync(args, cwd=cwd, timeout=_GH_TIMEOUT_S)
-    if res.returncode != 0:
-        where = f"PR #{value}" if value else "an open PR for the current branch"
-        detail = res.stderr.strip()
-        raise GitHubError(
-            f"--post-comments needs {where}, but `gh pr view` found none"
-            + (f" ({detail})" if detail else "")
-            + ". Open a PR first (e.g. `gh pr create`), or re-run without --post-comments."
-        )
-    try:
-        data = json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        raise GitHubError(f"could not parse `gh pr view` output: {exc}") from exc
-    if data.get("state") != "OPEN":
-        state = str(data.get("state", "unknown")).lower()
-        raise GitHubError(
-            f"--post-comments only posts to an open PR, but PR #{data.get('number')} is {state}."
-        )
-    number, url = data.get("number"), data.get("url")
-    if not (isinstance(number, int) and isinstance(url, str)):
-        raise GitHubError("`gh pr view` returned an incomplete PR record (number/url).")
-    # Address the PR's own repo (parsed from its url), not gh's cwd-derived {owner}/{repo}.
-    owner, repo = "{owner}", "{repo}"
-    if m := _PR_URL.search(url):
-        owner, repo = m.group(1), m.group(2)
-    return PrTarget(number=number, url=url, owner=owner, repo=repo)
+    return resolve_pr_state(
+        cwd,
+        value,
+        needed_by="--post-comments",
+        not_found_hint="Open a PR first (e.g. `gh pr create`), or re-run without --post-comments.",
+    ).target
 
 
 # --- diff line index (which lines can carry an inline comment) ------------------------
