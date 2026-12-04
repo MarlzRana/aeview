@@ -82,7 +82,7 @@ _READ_ONLY_SETTINGS = json.dumps(
 _CLEANUP_TIMEOUT = 10.0
 
 # Single-token allowlist for conversation IDs passed to `agy conversations clean --yes -- <id>`.
-_VALID_CONV_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_VALID_CONV_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 @dataclass(slots=True)
@@ -283,26 +283,23 @@ def _write_schema_file(schema: dict) -> Path:
         ) from exc
     path = Path(raw_path)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(schema, fh)
-        return path
-    except BaseException as exc:
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
-        if isinstance(exc, OSError):
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(schema, fh)
+        except OSError as exc:
             raise AdapterError(
                 f"antigravity failed to write schema file: {exc}", transient=False
             ) from exc
+    except BaseException:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
         raise
+    return path
 
 
 async def _cleanup_conversation(agy_bin: str, conversation_id: str) -> None:
     """Best-effort, bounded deletion of THIS review's saved conversation dir."""
-    if (
-        not conversation_id
-        or ".." in conversation_id
-        or not _VALID_CONV_ID.fullmatch(conversation_id)
-    ):
+    if ".." in conversation_id or not _VALID_CONV_ID.fullmatch(conversation_id):
         return
     proc: asyncio.subprocess.Process | None = None
     try:

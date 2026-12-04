@@ -177,8 +177,9 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     proc = _ok_proc()
     queue.append(proc)
     log = tmp_path / "inst" / "review.log"
+    prompt = 'Review "quoted" C:\\dir\\file\nsecond line'
 
-    out = await AntigravityAdapter().run("REVIEW PROMPT", "gemini-4-neon", tmp_path, log, "high")
+    out = await AntigravityAdapter().run(prompt, "gemini-4-neon", tmp_path, log, "high")
     assert out.review.verdict == "approve"
     assert out.usage.input_tokens == 120
     assert out.usage.output_tokens == 35
@@ -194,6 +195,7 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     assert argv[argv.index("--effort") + 1] == "high"
     assert "--disable-slash-commands" in argv
     assert run_call["kwargs"]["cwd"] == str(tmp_path)
+    assert run_call["kwargs"]["env"] is None
     assert run_call["kwargs"]["start_new_session"] is True
 
     # Read-anywhere / write-nowhere session settings.
@@ -217,9 +219,11 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     schema_path = Path(argv[argv.index("--json-schema") + 1])
     assert not schema_path.exists()
 
-    # Prompt sent as single NDJSON user event on stdin.
-    sent = json.loads(proc.stdin.written.decode("utf-8").strip())
-    assert sent == {"event": "user", "message": {"content": "REVIEW PROMPT"}}
+    # Prompt sent as a single NDJSON line with special JSON characters properly escaped.
+    raw_stdin = proc.stdin.written.decode("utf-8")
+    assert raw_stdin.endswith("\n")
+    assert raw_stdin.count("\n") == 1
+    assert json.loads(raw_stdin) == {"event": "user", "message": {"content": prompt}}
     assert proc.stdin.closed is True
 
     # Saved conversation was cleaned up after the run.
@@ -427,6 +431,18 @@ async def test_result_status_error_on_rc0_falls_back_to_stderr(spawn, tmp_path):
     assert ei.value.transient is True
 
 
+async def test_result_status_error_with_structured_output_still_fails(spawn, tmp_path):
+    _, queue = spawn
+    stream = _jsonl(
+        _init_event(),
+        _result_event(_REVIEW, status="ERROR", error="schema reprompt exhausted"),
+    )
+    queue.append(_FakeProc(stream, returncode=0))
+    with pytest.raises(AdapterError, match="schema reprompt exhausted") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert ei.value.transient is False
+
+
 async def test_last_result_event_wins_over_earlier_error(spawn, tmp_path):
     _, queue = spawn
     stream = _jsonl(
@@ -467,11 +483,12 @@ async def test_schema_invalid_structured_output_logs_error_and_fails(spawn, tmp_
     assert lines[-1]["kind"] == "error"
 
 
-async def test_broken_pipe_on_stdin_surfaces_child_exit(spawn, tmp_path):
+@pytest.mark.parametrize("exc_type", [BrokenPipeError, ConnectionResetError])
+async def test_broken_pipe_on_stdin_surfaces_child_exit(spawn, tmp_path, exc_type):
     class _Broken(_Sink):
         def write(self, data: bytes) -> None:
             del data
-            raise BrokenPipeError("broken")
+            raise exc_type("pipe closed")
 
     _, queue = spawn
     proc = _FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1)
@@ -929,6 +946,16 @@ async def test_non_lifecycle_event_conversation_id_is_ignored(spawn, tmp_path):
     assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "real-conv-id"]
 
 
+async def test_usage_coerces_numeric_strings_and_floats(spawn, tmp_path):
+    _, queue = spawn
+    queue.append(_ok_proc(usage={"input_tokens": "120", "output_tokens": 35.0}))
+    out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert out.review.verdict == "approve"
+    assert out.usage.input_tokens == 120
+    assert out.usage.output_tokens == 35
+    assert out.usage.cost_usd == 0.0
+
+
 async def test_malformed_usage_fields_default_to_zero(spawn, tmp_path):
     _, queue = spawn
     queue.append(
@@ -1011,6 +1038,167 @@ async def test_invoke_cancels_sibling_pipe_tasks_when_one_raises(spawn, tmp_path
     with pytest.raises(AdapterError, match="stdout exploded"):
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert stderr_cancelled is True
+
+
+async def test_communicate_jsonl_does_not_swallow_cancel_after_child_exit(spawn, tmp_path):
+    _, queue = spawn
+
+    class _CancelOnWait(_FakeProc):
+        async def wait(self) -> int:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel("late cancel")
+            return 0
+
+    proc = _CancelOnWait(_jsonl(_init_event(), _result_event()), returncode=0)
+    queue.append(proc)
+    writer = EventLogWriter(tmp_path / "review.log", harness="antigravity", model="gemini-4-neon")
+
+    async def runner() -> None:
+        await subproc.communicate_jsonl(
+            ["/bin/agy"],
+            cwd=tmp_path,
+            stdin_text="p\n",
+            writer=writer,
+            on_event=lambda _e: None,
+            label="antigravity",
+        )
+        # Cancellation requested right as proc.wait() returned must still be pending, not
+        # swallowed by communicate_jsonl's finally block.
+        await asyncio.sleep(0)
+
+    try:
+        with pytest.raises(asyncio.CancelledError, match="late cancel"):
+            await asyncio.create_task(runner())
+    finally:
+        writer.close()
+
+
+async def test_communicate_jsonl_propagates_cancel_during_pending_task_drain(spawn, tmp_path):
+    draining = asyncio.Event()
+    stderr_finished = False
+    task_ref: list[asyncio.Task[tuple[int, str]]] = []
+
+    class _BoomStdout:
+        async def read(self, _n: int = -1) -> bytes:
+            await asyncio.sleep(0)
+            raise RuntimeError("stdout exploded")
+
+    class _SlowCancelStderr:
+        async def read(self, _n: int = -1) -> bytes:
+            nonlocal stderr_finished
+            try:
+                await asyncio.sleep(30)
+                return b""
+            except asyncio.CancelledError:
+                draining.set()
+                # Cancel outer communicate_jsonl task while it is draining pending I/O tasks.
+                task_ref[0].cancel("cancel during drain")
+                await asyncio.sleep(0)
+                stderr_finished = True
+                raise
+
+    _, queue = spawn
+    proc = _FakeProc(b"")
+    proc.stdout = _BoomStdout()  # type: ignore[assignment]
+    proc.stderr = _SlowCancelStderr()  # type: ignore[assignment]
+    queue.append(proc)
+    writer = EventLogWriter(tmp_path / "review.log", harness="antigravity", model="gemini-4-neon")
+    try:
+        task = asyncio.create_task(
+            subproc.communicate_jsonl(
+                ["/bin/agy"],
+                cwd=tmp_path,
+                stdin_text="p\n",
+                writer=writer,
+                on_event=lambda _e: None,
+                label="antigravity",
+            )
+        )
+        task_ref.append(task)
+        with pytest.raises(asyncio.CancelledError, match="cancel during drain"):
+            await task
+        assert draining.is_set()
+        assert stderr_finished is True
+    finally:
+        writer.close()
+
+
+async def test_communicate_jsonl_kills_surviving_descendant_after_leader_exits(
+    monkeypatch, tmp_path
+):
+    # Real subprocess: leader spawns a SIGTERM-ignoring descendant that inherits stdout, then the
+    # leader exits immediately so asyncio sets proc.returncode while communicate_jsonl stays blocked
+    # on stdout. Cancelling/timing out must still kill the surviving process group.
+    child_ready = asyncio.Event()
+    captured: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+    real_kill_group = subproc.kill_group
+
+    async def capturing_exec(*args, **kwargs):
+        proc = await real_exec(*args, **kwargs)
+        captured.append(proc)
+        return proc
+
+    async def fast_kill_group(proc, *, grace=2.0, check_group=False):
+        await real_kill_group(proc, grace=min(grace, 0.05), check_group=check_group)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capturing_exec)
+    monkeypatch.setattr(subproc, "kill_group", fast_kill_group)
+
+    child_script = (
+        "import json, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print(json.dumps({'event': 'child_ready'}), flush=True); "
+        "time.sleep(30)"
+    )
+    leader_script = (
+        "import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-c', {child_script!r}], "
+        "stdout=sys.stdout, stderr=sys.stderr); "
+        "sys.exit(0)"
+    )
+
+    def on_event(ev: dict) -> None:
+        if ev.get("event") == "child_ready":
+            child_ready.set()
+
+    writer = EventLogWriter(tmp_path / "review.log", harness="antigravity", model="gemini-4-neon")
+    task = asyncio.create_task(
+        subproc.communicate_jsonl(
+            [sys.executable, "-c", leader_script],
+            cwd=tmp_path,
+            stdin_text="",
+            writer=writer,
+            on_event=on_event,
+            label="antigravity",
+        )
+    )
+    try:
+        await asyncio.wait_for(child_ready.wait(), timeout=5.0)
+        proc = captured[0]
+        # Wait until asyncio reaps the exited leader while the descendant still holds stdout open.
+        for _ in range(100):
+            if proc.returncode is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert proc.returncode == 0
+        assert subproc.signal_group(proc.pid, 0) is True
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Descendant must have been escalated to SIGKILL and removed from the process group.
+        for _ in range(50):
+            if not subproc.signal_group(proc.pid, 0):
+                break
+            await asyncio.sleep(0.02)
+        assert subproc.signal_group(proc.pid, 0) is False
+    finally:
+        if captured:
+            subproc.signal_group(captured[0].pid, signal.SIGKILL)
+        writer.close()
 
 
 async def test_writer_closed_before_conversation_cleanup(monkeypatch, tmp_path):
