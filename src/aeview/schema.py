@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Literal
 
 from jsonschema.validators import validator_for
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Severity = Literal["critical", "high", "medium", "low"]
 Category = Literal["bug", "security", "regression", "test_gap", "maintainability"]
@@ -377,6 +377,34 @@ class RunManifest(BaseModel):
     pid: int | None = None
     pr: ReviewedPr | None = None
     pr_post: PrPost | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lift_legacy_pr_post(cls, data: object) -> object:
+        """Read pre-0.0.16 `--post-comments` manifests that stored `target`/`head_sha` inside
+        `pr_post` (without `pr` or `invocation.post_comments`). Without this lift, `PrPost`'s
+        `extra="forbid"` would reject those on-disk runs so `list`/`result`/`prune_runs`/progress
+        sweeps would silently skip them."""
+        if not isinstance(data, Mapping):
+            return data
+        pr_post = data.get("pr_post")
+        if not isinstance(pr_post, Mapping) or (
+            "target" not in pr_post and "head_sha" not in pr_post
+        ):
+            return data
+        out = dict(data)
+        post = dict(pr_post)
+        target = post.pop("target", None)
+        head_sha = post.pop("head_sha", None)
+        out["pr_post"] = post
+        inv = out.get("invocation")
+        if out.get("pr") is None and target is not None:
+            scope = inv.get("scope") if isinstance(inv, Mapping) else None
+            base_ref = scope.get("base") if isinstance(scope, Mapping) else None
+            out["pr"] = {"target": target, "head_sha": head_sha, "base_ref": base_ref}
+        if isinstance(inv, Mapping) and "post_comments" not in inv and target is not None:
+            out["invocation"] = {**inv, "post_comments": True}
+        return out
 
 
 def review_output_json_schema() -> dict:

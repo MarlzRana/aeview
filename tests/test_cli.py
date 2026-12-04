@@ -1559,3 +1559,53 @@ def test_post_comments_cmd_concurrent_lock_prevents_double_post(
     assert post_count == 1
     after = store.read_manifest()
     assert after.overall == "done" and after.pr_post is not None and after.pr_post.review_url
+
+
+def test_legacy_pre_0_0_16_pr_post_manifest_works_with_list_result_sweep_and_post(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # A pre-0.0.16 `--post-comments` run.json stored target/head_sha inside pr_post with no `pr`
+    # field or `invocation.post_comments`; it must stay visible to list/result, sweepable, and
+    # postable without silently disappearing.
+    from aeview import cli
+
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    raw = json.loads((store.dir / "run.json").read_text("utf-8"))
+    raw.pop("pr", None)
+    raw["invocation"].pop("post_comments", None)
+    raw["pr_post"] = {
+        "target": {
+            "number": 7,
+            "url": "https://github.com/o/r/pull/7",
+            "owner": "o",
+            "repo": "r",
+        },
+        "head_sha": "deadbeefcafe",
+        "progress_comment_id": 9001,
+        "review_attempted": False,
+        "review_url": None,
+    }
+    (store.dir / "run.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    listed = CliRunner().invoke(app, ["list"])
+    assert listed.exit_code == 0 and store.run_id in listed.stdout
+    res = CliRunner().invoke(app, ["result", store.run_id])
+    assert res.exit_code == 1
+
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+    posted = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert posted.exit_code == 0
+    assert _gh_calls(log) == [
+        ("POST", "repos/o/r/pulls/7/reviews"),
+        ("DELETE", "repos/o/r/issues/comments/9001"),
+    ]
+
+    # Also verify `_sweep_stale_progress` still sweeps a legacy manifest's progress comment.
+    raw["pr_post"]["progress_comment_id"] = 9002
+    (store.dir / "run.json").write_text(json.dumps(raw), encoding="utf-8")
+    log.unlink()
+    cli._sweep_stale_progress(
+        PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r"), git_repo
+    )
+    assert _gh_calls(log) == [("DELETE", "repos/o/r/issues/comments/9002")]
