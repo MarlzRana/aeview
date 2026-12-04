@@ -475,6 +475,22 @@ def test_resolve_pr_state_empty_value_formats_like_current_branch(tmp_path, stub
         resolve_pr_target(tmp_path, "")
 
 
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"state": "OPEN", "number": 7, "url": ""},
+        {"state": "OPEN", "url": "https://github.com/o/r/pull/7"},
+        {"state": "OPEN", "number": True, "url": "https://github.com/o/r/pull/7"},
+    ],
+)
+def test_resolve_pr_state_incomplete_record_raises(tmp_path, monkeypatch, record):
+    from aeview.process import ProcResult
+
+    monkeypatch.setattr(github, "run_sync", lambda *a, **k: ProcResult(0, json.dumps(record), ""))
+    with pytest.raises(GitHubError, match="incomplete PR record"):
+        resolve_pr_state(tmp_path, None)
+
+
 # --- post_review ----------------------------------------------------------------------
 
 

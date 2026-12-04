@@ -1307,6 +1307,32 @@ def test_post_comments_cmd_tracks_ambiguous_vs_definite_failures_and_restores_on
     restored = store.read_manifest().pr_post
     assert restored is not None and restored.review_url == first_url and restored.review_attempted
 
+    # An ambiguous failure under --force also preserves the earlier review_url (while keeping
+    # review_attempted=True so non-forced calls stay blocked).
+    monkeypatch.setattr(cli, "post_review", real_post)
+    monkeypatch.setenv("AEVIEW_GH_API_FAIL", "timeout")
+    forced_ambig = CliRunner().invoke(app, ["post-comments", store.run_id, "--force"])
+    assert forced_ambig.exit_code == 2
+    kept = store.read_manifest().pr_post
+    assert kept is not None and kept.review_url == first_url and kept.review_attempted
+
+
+def test_post_comments_cmd_force_still_rejects_stale_pr(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+    assert CliRunner().invoke(app, ["post-comments", store.run_id]).exit_code == 0
+    assert len(_gh_calls(log)) == 1
+
+    # `--force` bypasses only the duplicate-post guard, never the unchanged-PR check.
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", "999999999999")
+    stale = CliRunner().invoke(app, ["post-comments", store.run_id, "--force"])
+    assert stale.exit_code == 2
+    assert "has moved since run" in stale.stderr
+    assert len(_gh_calls(log)) == 1
+
 
 def test_post_comments_cmd_dry_run_previews_without_mutating(
     aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
@@ -1348,6 +1374,27 @@ def test_post_comments_cmd_dry_run_approval_note(
     assert dry_json.exit_code == 0
     payload = json.loads(dry_json.stdout)
     assert payload["dry_run"] is True and payload["inline"] == 0 and payload["in_body"] == 0
+    assert not log.exists()
+
+
+def test_post_comments_cmd_dry_run_rejects_moved_and_closed_pr(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", "999999999999")
+    moved = CliRunner().invoke(app, ["post-comments", store.run_id, "--dry-run"])
+    assert moved.exit_code == 2
+    assert "has moved since run" in moved.stderr
+    assert not log.exists()
+
+    monkeypatch.delenv("AEVIEW_GH_HEAD_SHA")
+    monkeypatch.setenv("AEVIEW_GH_PR_STATE", "MERGED")
+    closed = CliRunner().invoke(app, ["post-comments", store.run_id, "--dry-run"])
+    assert closed.exit_code == 2
+    assert "only posts to an open PR" in closed.stderr
     assert not log.exists()
 
 
@@ -1601,7 +1648,8 @@ def test_legacy_pre_0_0_16_pr_post_manifest_works_with_list_result_sweep_and_pos
         ("DELETE", "repos/o/r/issues/comments/9001"),
     ]
 
-    # Also verify `_sweep_stale_progress` still sweeps a legacy manifest's progress comment.
+    # Also verify `_sweep_stale_progress` still sweeps a legacy manifest's progress comment and
+    # `resume` can still load and complete a legacy manifest's post-only path.
     raw["pr_post"]["progress_comment_id"] = 9002
     (store.dir / "run.json").write_text(json.dumps(raw), encoding="utf-8")
     log.unlink()
@@ -1609,3 +1657,89 @@ def test_legacy_pre_0_0_16_pr_post_manifest_works_with_list_result_sweep_and_pos
         PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r"), git_repo
     )
     assert _gh_calls(log) == [("DELETE", "repos/o/r/issues/comments/9002")]
+
+    raw["pr_post"]["progress_comment_id"] = None
+    (store.dir / "run.json").write_text(json.dumps(raw), encoding="utf-8")
+    log.unlink()
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 1
+    assert _gh_calls(log) == [("POST", "repos/o/r/pulls/7/reviews")]
+
+
+def test_resume_coordinates_lock_with_post_comments(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch
+):
+    # A `--post-comments` run whose initial post failed with 422 can be posted by either
+    # `resume` (post-only path) or `post-comments`. When both race after their initial reads,
+    # the shared per-run lock must ensure only one submits a GitHub review.
+    import threading
+    import time
+
+    import typer
+
+    from aeview import cli
+    from aeview.github import GitHubError
+
+    real_post = cli.post_review
+    monkeypatch.setattr(
+        cli, "post_review", lambda *a, **k: (_ for _ in ()).throw(GitHubError("HTTP 422"))
+    )
+    monkeypatch.chdir(git_repo)
+    CliRunner().invoke(app, ["run", "--scope", "pr", "--reviewers", "default", "--post-comments"])
+    store = _only_run()
+
+    real_load = cli._load_manifest_or_exit
+    real_resolve = cli.resolve_pr_state
+    post_started = threading.Event()
+    resume_may_lock = threading.Event()
+    post_count = 0
+    post_lock = threading.Lock()
+
+    def pause_resume_after_initial_read(run_id):
+        res = real_load(run_id)
+        if threading.current_thread().name == "resume-thread":
+            resume_may_lock.wait(timeout=5)
+        return res
+
+    def slow_post(*args, **kwargs):
+        nonlocal post_count
+        with post_lock:
+            post_count += 1
+        post_started.set()
+        resume_may_lock.set()
+        time.sleep(0.15)
+        return real_post(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_load_manifest_or_exit", pause_resume_after_initial_read)
+    monkeypatch.setattr(cli, "resolve_pr_state", real_resolve)
+    monkeypatch.setattr(cli, "post_review", slow_post)
+
+    results: dict[str, int] = {}
+
+    def run_post() -> None:
+        try:
+            cli.post_comments_cmd(run_id=store.run_id, force=False, dry_run=False, json_out=False)
+            results["post"] = 0
+        except typer.Exit as exc:
+            results["post"] = exc.exit_code
+
+    def run_resume() -> None:
+        try:
+            cli.resume(run_id=store.run_id, json_out=False)
+            results["resume"] = 0
+        except typer.Exit as exc:
+            results["resume"] = exc.exit_code
+
+    t_resume = threading.Thread(target=run_resume, name="resume-thread")
+    t_post = threading.Thread(target=run_post, name="post-thread")
+    t_resume.start()
+    t_post.start()
+    t_post.join(timeout=10)
+    resume_may_lock.set()
+    t_resume.join(timeout=10)
+
+    assert post_started.is_set()
+    assert results == {"post": 0, "resume": 2}
+    assert post_count == 1
+    after = store.read_manifest()
+    assert after.overall == "done" and after.pr_post is not None and after.pr_post.review_url

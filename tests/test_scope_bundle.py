@@ -385,6 +385,8 @@ def test_pr_scope_head_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monk
     monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
     r = _resolve(git_repo, "pr", capture_head=True)
     assert r.head_sha is None
+    assert r.spec.base == "main"
+    assert r.pr_target == target
 
 
 def test_pr_scope_base_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monkeypatch):
@@ -403,6 +405,7 @@ def test_pr_scope_base_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monk
     monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
     r = _resolve(git_repo, "pr", capture_head=True)
     assert r.head_sha is None
+    assert r.pr_target == target
     assert r.spec.base is None
 
 

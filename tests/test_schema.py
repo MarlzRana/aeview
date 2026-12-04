@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from aeview.schema import (
     PrTarget,
+    ReviewedPr,
     ReviewOutput,
     RunManifest,
     duplicate_groups_json_schema,
@@ -111,3 +112,40 @@ def test_run_manifest_lifts_legacy_pr_post_fields_and_keeps_extra_forbid():
     bad = {**legacy, "pr_post": {**legacy["pr_post"], "unexpected": 1}}
     with pytest.raises(ValidationError):
         RunManifest.model_validate_json(json.dumps(bad))
+
+
+def test_reviewed_pr_from_gh_record_valid_and_rejection_cases():
+    valid = ReviewedPr.from_gh_record(
+        {
+            "number": 7,
+            "url": "https://github.com/o/r/pull/7",
+            "headRefOid": "abc123",
+            "baseRefName": "main",
+        }
+    )
+    assert valid == ReviewedPr(
+        target=PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r"),
+        head_sha="abc123",
+        base_ref="main",
+    )
+
+    # Empty headRefOid/baseRefName normalize to None rather than empty strings.
+    empty_refs = ReviewedPr.from_gh_record(
+        {
+            "number": 7,
+            "url": "https://github.com/o/r/pull/7",
+            "headRefOid": "",
+            "baseRefName": "",
+        }
+    )
+    assert empty_refs is not None and empty_refs.head_sha is None and empty_refs.base_ref is None
+
+    # Missing/invalid number or url (including bool number and empty url) must be rejected.
+    for bad in [
+        {"url": "https://github.com/o/r/pull/7"},
+        {"number": 7},
+        {"number": 7, "url": ""},
+        {"number": True, "url": "https://github.com/o/r/pull/7"},
+        {"number": "7", "url": "https://github.com/o/r/pull/7"},
+    ]:
+        assert ReviewedPr.from_gh_record(bad) is None
