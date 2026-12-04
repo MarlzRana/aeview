@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,7 +13,8 @@ from aeview.harness import antigravity as agy_mod
 from aeview.harness import get_adapter, subproc
 from aeview.harness.antigravity import AntigravityAdapter, _cleanup_conversation
 from aeview.harness.base import AUTH_PROBE_TIMEOUT, AdapterError
-from aeview.harness.subproc import kill_group
+from aeview.harness.eventlog import EventLogWriter
+from aeview.harness.subproc import kill_group, read_jsonl
 from aeview.process import TIMED_OUT, ProcResult
 from aeview.schema import duplicate_groups_json_schema
 
@@ -96,6 +98,14 @@ class _FakeProc:
         self.stderr = _ByteStream(stderr)
         self.returncode = returncode
         self.pid = 5151
+        self.terminated = False
+        self.killed = False
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
 
     async def wait(self) -> int:
         return self.returncode if self.returncode is not None else 0
@@ -654,23 +664,22 @@ async def test_kill_escalates_when_parent_exits_on_term_but_child_survives(monke
     assert seen == [signal.SIGTERM, signal.SIGKILL]
 
 
-async def test_kill_signals_surviving_group_even_when_parent_already_exited(monkeypatch):
-    seen: list[int] = []
-    child_alive = True
+async def test_kill_skips_already_reaped_process(monkeypatch):
+    # Once proc.returncode is set, kill_group must return immediately without probing or
+    # signaling the PID (the OS may have already recycled it for another process group).
+    called = False
 
-    def fake_signal(_pid, sig):
-        nonlocal child_alive
-        if sig == 0:
-            return child_alive
-        seen.append(sig)
-        if sig == signal.SIGKILL:
-            child_alive = False
+    def fail_signal(_pid, _sig):
+        nonlocal called
+        called = True
         return True
 
     proc = _FakeProc(b"", returncode=0)
-    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    monkeypatch.setattr(subproc, "signal_group", fail_signal)
     await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
-    assert seen == [signal.SIGTERM, signal.SIGKILL]
+    assert called is False
+    assert proc.terminated is False
+    assert proc.killed is False
 
 
 async def test_kill_re_raises_cancelled_error_during_surviving_descendant_grace(monkeypatch):
@@ -683,7 +692,9 @@ async def test_kill_re_raises_cancelled_error_during_surviving_descendant_grace(
         if sig == 0:
             return child_alive
         seen.append(sig)
-        if sig == signal.SIGKILL:
+        if sig == signal.SIGTERM:
+            proc.returncode = -15
+        elif sig == signal.SIGKILL:
             child_alive = False
         return True
 
@@ -693,16 +704,154 @@ async def test_kill_re_raises_cancelled_error_during_surviving_descendant_grace(
         sleeping.set()
         await orig_sleep(30)
 
-    proc = _FakeProc(b"", returncode=0)
+    proc = _FakeProc(b"", returncode=None)
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     monkeypatch.setattr(subproc.asyncio, "sleep", slow_sleep)
 
     task = asyncio.create_task(kill_group(proc, grace=10.0))  # type: ignore[arg-type]
     await sleeping.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
+    task.cancel("stop now")
+    with pytest.raises(asyncio.CancelledError, match="stop now"):
         await task
     assert seen == [signal.SIGTERM, signal.SIGKILL]
+
+
+async def test_kill_falls_back_to_terminate_and_kill_when_killpg_term_fails(monkeypatch):
+    # If killpg(SIGTERM) returns False (e.g. ESRCH before setsid or EPERM) while the parent is
+    # still running, kill_group falls back to proc.terminate(), bounds the wait, and escalates
+    # to SIGKILL + proc.kill().
+    seen: list[int] = []
+
+    class _StubbornProc(_FakeProc):
+        def __init__(self) -> None:
+            super().__init__(b"", returncode=None)
+            self.wait_done = asyncio.Event()
+
+        def kill(self) -> None:
+            super().kill()
+            self.returncode = -9
+            self.wait_done.set()
+
+        async def wait(self) -> int:
+            await self.wait_done.wait()
+            return self.returncode if self.returncode is not None else 0
+
+    def fake_signal(_pid, sig):
+        if sig != 0:
+            seen.append(sig)
+        return False
+
+    proc = _StubbornProc()
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
+    assert proc.terminated is True
+    assert proc.killed is True
+    assert seen == [signal.SIGTERM, signal.SIGKILL]
+
+
+async def test_kill_reaps_already_vanished_group_without_sigkill(monkeypatch):
+    # Race: child already exited and its process group vanished (killpg->False), but proc.wait()
+    # has not reaped returncode yet. kill_group must reap without sending SIGKILL.
+    waited = False
+    seen: list[int] = []
+
+    class _JustExitedProc(_FakeProc):
+        def __init__(self) -> None:
+            super().__init__(b"", returncode=None)
+
+        async def wait(self) -> int:
+            nonlocal waited
+            waited = True
+            self.returncode = 0
+            return 0
+
+    def fake_signal(_pid, sig):
+        if sig != 0:
+            seen.append(sig)
+        return False
+
+    proc = _JustExitedProc()
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+    await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
+    assert waited is True
+    assert proc.killed is False
+    assert seen == [signal.SIGTERM]
+
+
+async def test_kill_cancels_during_vanished_group_reap_and_preserves_error(monkeypatch):
+    waiting = asyncio.Event()
+
+    class _SlowReapProc(_FakeProc):
+        def __init__(self) -> None:
+            super().__init__(b"", returncode=None)
+
+        def kill(self) -> None:
+            super().kill()
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            waiting.set()
+            if self.returncode is not None:
+                return self.returncode
+            await asyncio.sleep(30)
+            return 0
+
+    proc = _SlowReapProc()
+    monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
+    task = asyncio.create_task(kill_group(proc, grace=10.0))  # type: ignore[arg-type]
+    await waiting.wait()
+    task.cancel("reap cancelled")
+    with pytest.raises(asyncio.CancelledError, match="reap cancelled"):
+        await task
+    assert proc.killed is True
+
+
+async def test_read_jsonl_tees_valid_non_dict_json_without_calling_on_event(tmp_path):
+    raw = b'[1, 2]\n42\n"hello"\ntrue\n' + _jsonl(_init_event("conv-ok"), _result_event())
+    stream = _ByteStream(raw)
+    log = tmp_path / "review.log"
+    writer = EventLogWriter(log, harness="antigravity", model="gemini-4-neon")
+    received: list[dict] = []
+    try:
+        await read_jsonl(stream, writer, received.append)  # type: ignore[arg-type]
+    finally:
+        writer.close()
+
+    assert len(received) == 2
+    assert all(isinstance(item, dict) for item in received)
+    logged_events = [
+        json.loads(ln)["event"]
+        for ln in log.read_text().splitlines()
+        if json.loads(ln)["kind"] == "event"
+    ]
+    assert [1, 2] in logged_events
+    assert 42 in logged_events
+    assert "hello" in logged_events
+    assert True in logged_events
+
+
+async def test_real_signal_group_contract():
+    # Exercises real subproc.signal_group (no monkeypatch) against a nonexistent pgid and a real
+    # start_new_session=True child process.
+    assert subproc.signal_group(999_999_999, 0) is False
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(30)",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert subproc.signal_group(proc.pid, 0) is True
+        await kill_group(proc, grace=1.0)
+        assert proc.returncode is not None
+        assert subproc.signal_group(proc.pid, 0) is False
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 async def test_cleanup_ignores_invalid_ids_and_never_raises(monkeypatch):
