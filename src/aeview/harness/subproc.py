@@ -62,10 +62,12 @@ async def communicate_jsonl(
     stderr_task = asyncio.create_task(proc.stderr.read())
     stdin_task = asyncio.create_task(feed_stdin(proc.stdin, stdin_text))
     io_tasks = (read_task, stderr_task, stdin_task)
+    pipes_eof = False
     try:
         # Feed stdin concurrently with the readers so a large inline diff (>64 KB pipe buffer)
         # cannot deadlock while the child writes opening JSONL events.
         _, stderr, _ = await asyncio.gather(read_task, stderr_task, stdin_task)
+        pipes_eof = True
         returncode = await proc.wait()
     except Exception as exc:  # noqa: BLE001 - normalize unexpected failures to AdapterError
         # CancelledError is a BaseException and is handled in the finally via kill_group.
@@ -75,13 +77,25 @@ async def communicate_jsonl(
         ) from exc
     finally:
         try:
-            await kill_group(proc)
+            await kill_group(proc, check_group=not pipes_eof)
         finally:
-            for task in io_tasks:
-                if not task.done():
-                    task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.shield(asyncio.gather(*io_tasks, return_exceptions=True))
+            if any(not task.done() for task in io_tasks):
+                for task in io_tasks:
+                    if not task.done():
+                        task.cancel()
+                drain = asyncio.gather(*io_tasks, return_exceptions=True)
+                cancelled: asyncio.CancelledError | None = None
+                while not drain.done():
+                    try:
+                        await asyncio.shield(drain)
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                if cancelled is not None:
+                    raise cancelled
+            else:
+                for task in io_tasks:
+                    if not task.cancelled():
+                        task.exception()
 
     return returncode, stderr.decode("utf-8", errors="replace")
 
@@ -137,19 +151,26 @@ async def _force_kill(proc: asyncio.subprocess.Process, pid: int) -> None:
             await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=_REAP_TIMEOUT)
 
 
-async def kill_group(proc: asyncio.subprocess.Process, *, grace: float = 2.0) -> None:
+async def kill_group(
+    proc: asyncio.subprocess.Process,
+    *,
+    grace: float = 2.0,
+    check_group: bool = False,
+) -> None:
     """Terminate a still-running subprocess and its process group (TERM → grace → KILL).
 
-    Returns immediately when `proc` was already reaped (`proc.returncode is not None`) so a clean
-    exit never probes or signals a PID that the OS may have reused for another process group.
-    Once teardown begins on a live child, escalates on both `proc.returncode` and process-group
-    liveness (`signal_group(pid, 0)`), falling back to `proc.terminate()` / `proc.kill()` if
-    `killpg` fails while the child is still running.
+    Returns immediately when `proc` was already reaped (`proc.returncode is not None`) unless
+    `check_group=True` (used when stdout/stderr pipes remain open, indicating a surviving
+    descendant holds the process group so the OS cannot have recycled its PGID). Once teardown
+    begins on a live child, escalates on both `proc.returncode` and process-group liveness
+    (`signal_group(pid, 0)`), falling back to `proc.terminate()` / `proc.kill()` if `killpg`
+    fails while the leader is still running.
     """
-    if proc.returncode is not None:
-        return
     pid = proc.pid
-    if not signal_group(pid, signal.SIGTERM):
+    if proc.returncode is not None:
+        if not check_group or not signal_group(pid, signal.SIGTERM):
+            return
+    elif not signal_group(pid, signal.SIGTERM):
         with contextlib.suppress(OSError):
             proc.terminate()
     try:
