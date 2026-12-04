@@ -51,7 +51,7 @@ from .base import (
     run_review,
 )
 from .eventlog import EventLogWriter
-from .subproc import feed_stdin, kill_group, read_jsonl
+from .subproc import communicate_jsonl, kill_group
 
 # Valid `--effort` levels accepted by the `agy` CLI; "default"/None leaves the flag unset.
 _EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -134,8 +134,16 @@ class AntigravityAdapter:
         try:
             schema_path = _write_schema_file(schema)
             argv = self._argv(agy_bin, schema_path, model, effort)
+            payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
             async with asyncio.timeout(timeout):
-                returncode, stderr_text = await self._invoke(argv, prompt, cwd, writer, state)
+                returncode, stderr_text = await communicate_jsonl(
+                    argv,
+                    cwd=cwd,
+                    stdin_text=payload,
+                    writer=writer,
+                    on_event=state.observe,
+                    label=self.name,
+                )
             out = self._interpret(state.last_result, returncode, stderr_text)
             if validate is not None:
                 try:
@@ -181,61 +189,6 @@ class AntigravityAdapter:
         schema: dict | None = None,
     ) -> HarnessOutput:
         return await run_review(self, prompt, model, cwd, log_path, thinking, timeout, schema)
-
-    async def _invoke(
-        self,
-        argv: list[str],
-        prompt: str,
-        cwd: Path,
-        writer: EventLogWriter,
-        state: _StreamState,
-    ) -> tuple[int, str]:
-        """Spawn `agy`, stream NDJSON stdin/stdout concurrently, return (rc, stderr)."""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(cwd),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-        except FileNotFoundError as exc:
-            raise AdapterError(f"antigravity binary not found: {exc}", transient=False) from exc
-        except OSError as exc:
-            raise AdapterError(f"antigravity failed to start: {exc}", transient=False) from exc
-
-        assert proc.stdin is not None
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-        payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
-        read_task = asyncio.create_task(read_jsonl(proc.stdout, writer, state.observe))
-        stderr_task = asyncio.create_task(proc.stderr.read())
-        stdin_task = asyncio.create_task(feed_stdin(proc.stdin, payload))
-        io_tasks = (read_task, stderr_task, stdin_task)
-        try:
-            # Feed stdin concurrently with the readers so a large inline diff (>64 KB pipe buffer)
-            # cannot deadlock while agy writes its opening `init` event.
-            _, stderr, _ = await asyncio.gather(read_task, stderr_task, stdin_task)
-            returncode = await proc.wait()
-        except Exception as exc:  # noqa: BLE001 - normalize unexpected failures to AdapterError
-            # CancelledError is a BaseException and is handled in the finally via kill_group.
-            detail = str(exc)
-            raise AdapterError(
-                f"antigravity run failed: {detail}", transient=looks_transient(detail)
-            ) from exc
-        finally:
-            try:
-                await kill_group(proc)
-            finally:
-                for task in io_tasks:
-                    if not task.done():
-                        task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(asyncio.gather(*io_tasks, return_exceptions=True))
-
-        stderr_text = stderr.decode("utf-8", errors="replace")
-        return returncode, stderr_text
 
     def _argv(
         self,

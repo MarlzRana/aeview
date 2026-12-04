@@ -37,7 +37,7 @@ from .base import (
 )
 from .eventlog import EventLogWriter
 from .prompt_schema import MAX_ATTEMPTS, RETRY_SUFFIX, embed_schema, extract_json
-from .subproc import feed_stdin, kill_group, read_jsonl
+from .subproc import communicate_jsonl
 
 # pi thinking levels from its CLI (`--thinking`); "default"/None leaves the flag unset.
 _THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
@@ -254,47 +254,16 @@ class PiAdapter:
         # Unix socket EINVAL's under a deep path (sandbox-exec). Reviewer scratch is set on
         # the inner `env TMPDIR=pi-tmp pi …` argv instead.
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(cwd),
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-        except FileNotFoundError as exc:
-            raise AdapterError(f"pi binary not found: {exc}", transient=False) from exc
-        except OSError as exc:
-            raise AdapterError(f"pi failed to start: {exc}", transient=False) from exc
-
-        assert proc.stdin is not None
-        assert proc.stdout is not None
-        assert proc.stderr is not None
         events: list[dict] = []
-        try:
-            # Feed stdin concurrently with the readers. An inline review prompt can exceed the
-            # pipe buffer (~64KB); if we drain first, a child that already wrote session-start
-            # JSONL deadlocks until the outer timeout. communicate() does the same gather.
-            _, stderr, _ = await asyncio.gather(
-                read_jsonl(proc.stdout, writer, events.append),
-                proc.stderr.read(),
-                feed_stdin(proc.stdin, prompt),
-            )
-            returncode = await proc.wait()
-        except Exception as exc:  # noqa: BLE001 - normalize unexpected failures to AdapterError
-            # CancelledError is a BaseException and is handled in the finally via kill_group.
-            detail = str(exc)
-            raise AdapterError(
-                f"pi run failed: {detail}", transient=looks_transient(detail)
-            ) from exc
-        finally:
-            # Reap on timeout, cancel (Ctrl-C), AdapterError, or any other unwind. kill_group is a
-            # no-op if the process and its group already exited.
-            await kill_group(proc)
-
-        stderr_text = stderr.decode("utf-8", errors="replace")
+        returncode, stderr_text = await communicate_jsonl(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin_text=prompt,
+            writer=writer,
+            on_event=events.append,
+            label=self.name,
+        )
         if returncode != 0:
             detail = stderr_text.strip() or f"exit {returncode}"
             raise AdapterError(
