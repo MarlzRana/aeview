@@ -14,14 +14,13 @@ from pathlib import Path
 from .config import Settings
 from .contenthash import FrontmatterLayoutError, check_rewritable
 from .resolve import (
-    RESERVED_REVIEWER_NAMES,
     REVIEWER_FILE,
-    SAFE_REVIEWER_NAME,
     ResolveError,
     Reviewer,
     load_reviewer,
     parse_reviewer,
 )
+from .schema import RESERVED_REVIEWER_NAMES, SAFE_REVIEWER_NAME
 
 _CONTAINERS = (Path(".aeview") / "reviewers", Path("reviewers"))
 _SKIP_CHILDREN = frozenset({".git", "node_modules", ".aeview", "reviewers"})

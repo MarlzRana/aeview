@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TypeGuard
 from urllib.parse import unquote, urlsplit
 
+from .schema import GIT_URL_PREFIXES
 from .schema import LockSourceType as SourceType
 
 _GITHUB_HOST = "github.com"
@@ -156,7 +157,7 @@ def parse_source(raw: str, cwd: Path) -> ParsedSource:
         raise SourceError(f"'{base}': use https:// (plain http is not supported)")
     if base.startswith("https://"):
         return _parse_https(base, ref, selector)
-    if base.startswith(("ssh://", "git@", "file://")):
+    if base.startswith(GIT_URL_PREFIXES):  # https:// was handled above
         if base.startswith("ssh://") and urlsplit(base).password:
             raise SourceError("an ssh:// source URL must not carry a password")
         return ParsedSource(type="git", url=base, display=base, ref=ref, selector=selector)

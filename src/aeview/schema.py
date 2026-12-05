@@ -336,15 +336,16 @@ class RunManifest(BaseModel):
 
 # Names that can't be reviewers because they're CLI keywords. `all` is the bulk-sweep
 # keyword for --reviewers, so a reviewer named `all` would be unreachable by name.
-RESERVED_REVIEWER_NAMES = {"all"}
+RESERVED_REVIEWER_NAMES: frozenset[str] = frozenset({"all"})
 # A reviewer name is also a directory name (`init`, `add`), so it's confined to a safe charset.
 # fullmatch (not match): re's `$` also matches before a trailing newline, so `match` would let
 # a name like "foo\n" through and create a newline-bearing reviewer dir.
 SAFE_REVIEWER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 LockSourceType = Literal["github", "git", "local"]
-# The transports `aeview add` records for a git source (never `ext::` and friends).
-_GIT_URL_PREFIXES = ("https://", "ssh://", "git@", "file://")
+# The transports `aeview add` accepts and records for a git source (never `ext::` and friends);
+# `sources.parse_source` and the lock validator share this one list.
+GIT_URL_PREFIXES = ("https://", "ssh://", "git@", "file://")
 
 
 def _check_reviewer_name(value: str) -> str:
@@ -390,7 +391,7 @@ class ReviewerLockEntry(BaseModel):
     def _source_consistent(self) -> ReviewerLockEntry:
         if (self.commit is None) != (self.source_type == "local"):
             raise ValueError("a git source needs a `commit`; a local source has none")
-        if self.source_type != "local" and not self.url.startswith(_GIT_URL_PREFIXES):
+        if self.source_type != "local" and not self.url.startswith(GIT_URL_PREFIXES):
             raise ValueError(f"unsupported url {self.url!r}")
         # A relative local url is scope-root-relative; `..` would reach the rest of the machine
         # (an absolute path stays the explicit out-of-scope form).

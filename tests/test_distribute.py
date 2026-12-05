@@ -1180,3 +1180,110 @@ def test_reviewers_locked_at_different_commits_are_assessed_separately(upstream,
     assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0  # at the newer commit
     rows = {r["name"]: r["status"] for r in json.loads(_run("check", "-p", "--json").output)}
     assert rows == {"perf": "update available", "sec": "up-to-date"}
+
+
+# --- cycle-7 review fixes -----------------------------------------------------------------------
+
+
+def test_rename_and_override_carry_keep_an_indented_mapping_valid(upstream, project):
+    upstream.write("reviewers/ind/REVIEWER.md", "---\n  name: ind\n  description: d\n---\nbody\n")
+    upstream.commit()
+    assert _run("add", f"{upstream.url}@ind", "--rename", "ind2", "-p", "-y").exit_code == 0
+    md = _installed(project, "ind2")
+    assert '  name: "ind2"' in md.read_text()
+    md.write_text(
+        md.read_text().replace(
+            "---\nbody", "  " + _OVERRIDE.replace("\n  ", "\n    ") + "---\nbody"
+        )
+    )
+    upstream.write(  # upstream switches to a column-0 mapping
+        "reviewers/ind/REVIEWER.md", "---\nname: ind\ndescription: d\n---\nnew body\n"
+    )
+    upstream.commit()
+    assert _run("update", "-p", "-y").exit_code == 0
+    r = resolve_reviewer("ind2", project, Settings())
+    assert r.harness_source == "override-harnesses" and "new body" in r.body
+
+
+def test_install_g_restores_the_global_lock_only(upstream, project, aeview_home):
+    assert _run("add", f"{upstream.url}@perf", "-g", "-y").exit_code == 0
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    shutil.rmtree(aeview_home / "reviewers" / "perf")
+    shutil.rmtree(_installed(project, "sec").parent)
+    res = _run("install", "-g")
+    assert res.exit_code == 0 and "restored perf" in res.output and "sec" not in res.output
+    assert (aeview_home / "reviewers" / "perf" / "REVIEWER.md").exists()
+    assert not _installed(project, "sec").exists()
+
+
+def test_check_json_carries_the_failure_reason(upstream, project, tmp_path):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    bad = f"file://{tmp_path}/nope"
+    lock_path.write_text(lock_path.read_text().replace(upstream.url, bad))
+    row = json.loads(_run("check", "-p", "--json").output)[0]
+    assert (row["status"], row["local"], row["upstream"]) == ("unreachable", "ok", "unreachable")
+    assert bad in row["error"]
+
+
+def test_symlink_chains_cannot_make_the_walk_exponential(upstream, project, monkeypatch):
+    from aeview import installer
+
+    monkeypatch.setattr(installer, "MAX_REVIEWER_FILES", 5)
+    base = upstream.path / "reviewers" / "perf"
+    for i in range(20):  # d0/{a,b} -> d1, d1/{a,b} -> d2, ... : 2^20 paths, no files
+        (base / f"d{i}").mkdir()
+    for i in range(19):
+        (base / f"d{i}" / "a").symlink_to(f"../d{i + 1}", target_is_directory=True)
+        (base / f"d{i}" / "b").symlink_to(f"../d{i + 1}", target_is_directory=True)
+    (base / "d19" / ".keep").write_text("")
+    upstream.commit()
+    res = _run("add", f"{upstream.url}@perf", "-p", "-y")
+    assert res.exit_code == 2 and "directories (limit 20)" in res.output
+
+
+def test_doctor_warns_about_a_modified_install(upstream, project):
+    from aeview.doctor import run_doctor
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    _installed(project, "perf").write_text(_md("perf", body="EDIT"))
+    check = {c.name: c for c in run_doctor(project, Settings()).checks}["lock:project"]
+    assert check.status == "warn" and "perf (modified)" in check.detail
+
+
+def test_lock_flock_is_exclusive_and_released(project):
+    import fcntl
+    import os
+
+    from aeview.lockfile import locked, scope_for
+
+    scope = scope_for("project", project)
+    with locked(scope):
+        fd = os.open(scope.reviewers_dir, os.O_RDONLY)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(fd)
+    fd = os.open(scope.reviewers_dir, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # free again once the context exits
+    os.close(fd)
+
+
+def test_multi_line_errors_keep_their_line_breaks(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    data = json.loads(lock_path.read_text())
+    data["reviewers"]["perf"]["path"] = "../x"
+    lock_path.write_text(json.dumps(data))
+    res = _run("check", "-p")
+    assert res.exit_code == 2 and "ReviewerLock\n" in res.output
+
+
+def test_from_home_check_and_doctor_see_one_scope(upstream, aeview_home, monkeypatch):
+    from aeview.doctor import run_doctor
+
+    monkeypatch.chdir(aeview_home.parent)
+    assert _run("add", f"{upstream.url}@perf", "-y").exit_code == 0
+    rows = json.loads(_run("check", "--json").output)
+    assert [(r["scope"], r["name"]) for r in rows] == [("global", "perf")]
+    names = [c.name for c in run_doctor(aeview_home.parent, Settings()).checks]
+    assert names.count("lock:global") == 1 and "lock:project" not in names

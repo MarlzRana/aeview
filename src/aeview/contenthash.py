@@ -78,6 +78,24 @@ def _key_spans(front: str, key_name: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _top_indent(front: str) -> str:
+    """The indentation of the frontmatter's top-level keys ("" for the usual column-0 mapping)."""
+    try:
+        node = yaml.compose(front, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return ""
+    if not isinstance(node, yaml.MappingNode) or not node.value:
+        return ""
+    return " " * node.value[0][0].start_mark.column
+
+
+def _reindent(block: str, indent: str) -> str:
+    """`block` (an extracted top-level entry, at its source's indentation) moved to `indent`."""
+    lines = block.split("\n")
+    own = len(lines[0]) - len(lines[0].lstrip(" "))
+    return "\n".join(indent + line[own:] if line.strip() else line for line in lines)
+
+
 def _is_filler(line: str) -> bool:
     stripped = line.strip()
     return not stripped or stripped.startswith("#")
@@ -155,11 +173,12 @@ def splice_override(text: str, block: str) -> str:
     bounds = _front_bounds(stripped)
     if bounds is None:
         return stripped  # no frontmatter to carry it; parse_reviewer rejects such a file anyway
-    _, end = bounds
+    start, end = bounds
     head = stripped[:end]
     if not head.endswith("\n"):
         head += "\n"
-    return head + block + "\n" + stripped[end:]
+    # Match the destination's indentation: upstream may indent its mapping differently from ours.
+    return head + _reindent(block, _top_indent(stripped[start:end])) + "\n" + stripped[end:]
 
 
 def set_name(text: str, name: str) -> str:
@@ -175,7 +194,7 @@ def set_name(text: str, name: str) -> str:
         raise FrontmatterLayoutError("REVIEWER.md has no single top-level name: to rename")
     lines = text[start:end].split("\n")
     lo, hi = spans[0]
-    lines[lo:hi] = [f'name: "{name}"']
+    lines[lo:hi] = [f'{_top_indent(text[start:end])}name: "{name}"']
     return text[:start] + "\n".join(lines) + text[end:]
 
 
@@ -186,9 +205,13 @@ def reviewer_files(
     UTF-8 path bytes. Symlinks are followed only when they resolve inside `root` (the checkout, or
     the reviewer dir itself once installed) — anything else is skipped so a hostile source can't
     pull `~/.ssh/...` into the copy. With `max_files`, the walk stops as soon as it's exceeded,
-    so a huge tree is refused without being enumerated."""
+    so a huge tree is refused without being enumerated — and directory visits are capped too,
+    since aliases are walked per path and a chain of `{a,b} -> next` links would otherwise cost
+    2^depth visits while holding no files at all."""
     real_root = root.resolve()
     out: list[tuple[str, Path]] = []
+    max_dirs = None if max_files is None else 4 * max_files
+    visits = 0
 
     def walk(directory: Path, rel: str, ancestors: frozenset[Path]) -> None:
         # Only a directory already on the current path is a loop; a second, distinct path to the
@@ -197,6 +220,12 @@ def reviewer_files(
         if real_dir in ancestors or not real_dir.is_relative_to(real_root):
             return
         ancestors = ancestors | {real_dir}
+        nonlocal visits
+        visits += 1
+        if max_dirs is not None and visits > max_dirs:
+            raise ReviewerFilesError(
+                f"{reviewer_dir.name} spans more than {max_dirs} directories (limit {max_dirs})"
+            )
         try:
             entries = sorted(os.scandir(directory), key=lambda e: e.name)
         except OSError as exc:

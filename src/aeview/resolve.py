@@ -25,12 +25,7 @@ from jsonschema.validators import validator_for
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .config import HarnessInstance, Settings, ensure_seeded, split_frontmatter
-from .schema import (  # noqa: F401 - the names are re-exported for callers of resolve
-    CUSTOMIZABLE_SLOTS,
-    RESERVED_REVIEWER_NAMES,
-    SAFE_REVIEWER_NAME,
-    RosterEntry,
-)
+from .schema import CUSTOMIZABLE_SLOTS, RESERVED_REVIEWER_NAMES, RosterEntry
 
 REVIEWER_FILE = "REVIEWER.md"
 DEDUP_PROMPT_FILE = "DEDUPLICATION.md"

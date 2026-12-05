@@ -113,3 +113,12 @@ def test_local_sources_resolve_against_cwd(tmp_path):
 def test_parse_source_rejects(raw):
     with pytest.raises(SourceError):
         parse_source(raw, Path("/cwd"))
+
+
+def test_home_and_cwd_shorthands_are_local(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = parse_source("~/revs", Path("/cwd"))
+    assert (home.type, home.url) == ("local", str((tmp_path / "revs").resolve()))
+    for raw, expected in ((".", tmp_path), ("..", tmp_path.parent)):
+        parsed = parse_source(raw, tmp_path)
+        assert (parsed.type, parsed.url) == ("local", str(expected.resolve()))

@@ -56,8 +56,6 @@ from .report import (
     run_gate_dict,
 )
 from .resolve import (
-    RESERVED_REVIEWER_NAMES,
-    SAFE_REVIEWER_NAME,
     DedupPromptSource,
     DiscoveredReviewer,
     ResolveError,
@@ -80,6 +78,8 @@ from .runstore import (
     reconcile_interrupted,
 )
 from .schema import (
+    RESERVED_REVIEWER_NAMES,
+    SAFE_REVIEWER_NAME,
     DedupPlan,
     Invocation,
     PrPost,
@@ -1306,7 +1306,9 @@ def _fail(message: str) -> NoReturn:
 def _warn(message: str) -> None:
     # Messages here can carry source/lock-controlled text (dir names, frontmatter values quoted
     # in validation errors), so control characters are stripped like on the rich screens.
-    typer.echo(f"aeview: {installui.plain(message)}", err=True)
+    # Per line, so multi-line git/pydantic errors keep their line breaks.
+    safe_text = "\n".join(installui.plain(line) for line in message.splitlines())
+    typer.echo(f"aeview: {safe_text}", err=True)
 
 
 def _flagged_scope(project: bool, global_: bool, cwd: Path) -> Scope | None:

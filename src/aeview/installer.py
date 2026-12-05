@@ -41,8 +41,8 @@ from .lockfile import (
     read_lock,
     scope_for,
 )
-from .resolve import REVIEWER_FILE, SAFE_REVIEWER_NAME, ResolveError, load_reviewer
-from .schema import LockSourceType, ReviewerLock, ReviewerLockEntry
+from .resolve import REVIEWER_FILE, ResolveError, load_reviewer
+from .schema import SAFE_REVIEWER_NAME, LockSourceType, ReviewerLock, ReviewerLockEntry
 from .sources import ParsedSource
 
 MAX_REVIEWER_BYTES = 2 * 1024 * 1024
@@ -196,10 +196,11 @@ def _install_from(
     Without `force`, an existing dir is replaced only if it still matches its lock `entry` *now*
     — planning ran before the fetch and the confirm prompt, and an editor may have saved since."""
     target = _target(scope, name)
-    if not force and target.exists() and (entry is None or local_state(scope, name, entry) != "ok"):
-        raise InstallError(
-            _modified_msg(name) if entry else f"{target} appeared meanwhile (--force to overwrite)"
-        )
+    if not force and target.exists():
+        if entry is None:
+            raise InstallError(f"{target} appeared meanwhile (--force to overwrite)")
+        if local_state(scope, name, entry) != "ok":
+            raise InstallError(_modified_msg(name))
     existing = target / REVIEWER_FILE
     try:
         override = extract_override(existing.read_text(encoding="utf-8"))
@@ -297,8 +298,9 @@ def plan_add(
         entry = lock.reviewers.get(name)
         item = AddItem(candidate, name, replaces=exists)
         if force:
-            pass
-        elif entry is not None and not _same_source(entry, tree, scope, candidate.relpath):
+            items.append(item)
+            continue
+        if entry is not None and not _same_source(entry, tree, scope, candidate.relpath):
             # Checked even when the dir is missing (a fresh clone before `aeview install`): the
             # lock entry is what records the source, and a teammate committed it.
             ref = f"#{entry.ref}" if entry.ref else ""

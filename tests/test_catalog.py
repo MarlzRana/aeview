@@ -100,3 +100,9 @@ def test_merge_key_override_makes_a_reviewer_invalid(tmp_path):
     _rev(tmp_path / "sneaky", extra="<<: {override-harnesses: [{harness: codex, model: m}]}\n")
     cat = discover(tmp_path, None, _SETTINGS)
     assert cat.valid == [] and "indirectly" in (cat.candidates[0].error or "")
+
+
+def test_unsafe_directory_names_are_invalid(tmp_path):
+    _rev(tmp_path / "bad name", name="bad name")
+    cat = discover(tmp_path, None, _SETTINGS)
+    assert cat.valid == [] and "invalid reviewer name" in (cat.candidates[0].error or "")
