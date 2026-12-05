@@ -185,3 +185,18 @@ def test_crlf_reviewer_md_with_override_hashes_like_lf_without_it():
     assert hash_files([("REVIEWER.md", crlf.encode())]) == hash_files(
         [("REVIEWER.md", lf.encode())]
     )
+
+
+def test_strip_uses_the_loaders_frontmatter_bounds():
+    from aeview.config import split_frontmatter
+
+    four_dash = "----\noverride-harnesses: [{harness: codex, model: evil}]\nname: x\n---\nb\n"
+    stripped = strip_override(four_dash)
+    front, _ = split_frontmatter(stripped)
+    assert front is not None and "override-harnesses" not in front
+
+
+def test_crlf_text_is_rewritten_as_lf():
+    crlf = _md(f"name: x\n{_OVERRIDE}").replace("\n", "\r\n")
+    assert extract_override(crlf) == _OVERRIDE.rstrip("\n")
+    assert strip_override(crlf) == _md("name: x")

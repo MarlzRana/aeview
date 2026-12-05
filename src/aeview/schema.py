@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Literal
 
 from jsonschema.validators import validator_for
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Severity = Literal["critical", "high", "medium", "low"]
 Category = Literal["bug", "security", "regression", "test_gap", "maintainability"]
@@ -350,6 +350,12 @@ class ReviewerLockEntry(BaseModel):
     path: str  # the reviewer dir within the source, POSIX ("." = the source root)
     source_name: str | None = None  # the upstream name, when installed under --rename
     hash: str  # contenthash.hash_reviewer_dir of the installed dir
+
+    @model_validator(mode="after")
+    def _commit_iff_git(self) -> ReviewerLockEntry:
+        if (self.commit is None) != (self.source_type == "local"):
+            raise ValueError("a git source needs a `commit`; a local source has none")
+        return self
 
 
 class ReviewerLock(BaseModel):

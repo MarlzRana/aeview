@@ -66,9 +66,13 @@ INSTALL_ERRORS = (
     OSError,
     UnicodeDecodeError,
 )
-# The only dot-dirs aeview creates in a reviewers dir (`_stage` / `_swap_in` / `remove_one`):
-# `sweep` touches nothing else, so a user's own `.drafts.old-2025` is left alone.
+# The only dot-dirs aeview creates in a reviewers dir, built by `_txn_dir` and recognized by
+# `_TXN_DIR`: `sweep` touches nothing else, so a user's own `.drafts.old-2025` is left alone.
 _TXN_DIR = re.compile(r"\.([A-Za-z0-9_-]+)\.(tmp|old)-[0-9a-f]{8}")
+
+
+def _txn_dir(scope: Scope, name: str, kind: Literal["tmp", "old"]) -> Path:
+    return scope.reviewers_dir / f".{name}.{kind}-{uuid.uuid4().hex[:8]}"
 
 
 def _target(scope: Scope, name: str) -> Path:
@@ -131,7 +135,8 @@ def _materialize(
 
 
 def _stage(scope: Scope, name: str) -> Path:
-    return _target(scope, name).with_name(f".{name}.tmp-{uuid.uuid4().hex[:8]}")
+    _target(scope, name)  # validates the name before it's used in a path
+    return _txn_dir(scope, name, "tmp")
 
 
 def _swap_in(scope: Scope, name: str, staged: Path) -> None:
@@ -139,7 +144,7 @@ def _swap_in(scope: Scope, name: str, staged: Path) -> None:
     runs after the lock write — so a crash between the swap and that write can roll back."""
     target = _target(scope, name)
     if target.exists():
-        os.replace(target, scope.reviewers_dir / f".{name}.old-{uuid.uuid4().hex[:8]}")
+        os.replace(target, _txn_dir(scope, name, "old"))
     os.replace(staged, target)
 
 
@@ -173,7 +178,7 @@ def sweep(scope: Scope, lock: ReviewerLock) -> None:
         )
         if rollback:
             if target.exists():
-                aside = scope.reviewers_dir / f".{name}.tmp-{uuid.uuid4().hex[:8]}"
+                aside = _txn_dir(scope, name, "tmp")
                 os.replace(target, aside)
                 shutil.rmtree(aside, ignore_errors=True)
             os.replace(child, target)
@@ -182,12 +187,28 @@ def sweep(scope: Scope, lock: ReviewerLock) -> None:
 
 
 def _install_from(
-    scope: Scope, src: Path, root: Path, name: str, source_name: str, settings: Settings
+    scope: Scope,
+    src: Path,
+    root: Path,
+    name: str,
+    source_name: str,
+    settings: Settings,
+    *,
+    entry: ReviewerLockEntry | None,
+    force: bool,
 ) -> str:
     """Stage, validate, swap in, and hash one reviewer; keeps the existing dir's
     `override-harnesses:`. The staged copy must load exactly as `aeview run` would load it, so a
-    broken upstream never replaces a working reviewer (or becomes the locked hash)."""
-    existing = _target(scope, name) / REVIEWER_FILE
+    broken upstream never replaces a working reviewer (or becomes the locked hash).
+
+    Without `force`, an existing dir is replaced only if it still matches its lock `entry` *now*
+    — planning ran before the fetch and the confirm prompt, and an editor may have saved since."""
+    target = _target(scope, name)
+    if not force and target.exists() and (entry is None or local_state(scope, name, entry) != "ok"):
+        raise InstallError(
+            _modified_msg(name) if entry else f"{target} appeared meanwhile (--force to overwrite)"
+        )
+    existing = target / REVIEWER_FILE
     try:
         override = extract_override(existing.read_text(encoding="utf-8"))
     except OSError, UnicodeDecodeError, FrontmatterLayoutError:
@@ -301,10 +322,25 @@ def _modified_msg(name: str) -> str:
 
 
 def add_one(
-    scope: Scope, lock: ReviewerLock, tree: SourceTree, item: AddItem, settings: Settings
+    scope: Scope,
+    lock: ReviewerLock,
+    tree: SourceTree,
+    item: AddItem,
+    settings: Settings,
+    *,
+    force: bool,
 ) -> ReviewerLockEntry:
     candidate = item.candidate
-    digest = _install_from(scope, candidate.path, tree.root, item.name, candidate.name, settings)
+    digest = _install_from(
+        scope,
+        candidate.path,
+        tree.root,
+        item.name,
+        candidate.name,
+        settings,
+        entry=lock.reviewers.get(item.name),
+        force=force,
+    )
     entry = ReviewerLockEntry(
         source=tree.parsed.display,
         source_type=tree.parsed.type,
@@ -463,7 +499,9 @@ def apply_update(
         return
     source_name = st.entry.source_name or st.name
     try:
-        digest = _install_from(scope, up.src, up.root, st.name, source_name, settings)
+        digest = _install_from(
+            scope, up.src, up.root, st.name, source_name, settings, entry=st.entry, force=force
+        )
     except INSTALL_ERRORS as exc:
         st.apply_error = str(exc)
         return
@@ -506,7 +544,7 @@ def restore(
             with _locked_tree(scope, source_type, url, commit) as root:
                 for name in names:
                     entry = lock.reviewers[name]
-                    results[name] = _restore_one(scope, entry, name, root, settings)
+                    results[name] = _restore_one(scope, entry, name, root, settings, force=force)
         except (FetchError, InstallError) as exc:
             for name in names:
                 results[name] = RestoreResult(name, None, str(exc))
@@ -523,14 +561,19 @@ def _locked_tree(
             raise InstallError(f"local source {path} is not a directory")
         yield path
         return
-    if commit is None:
-        raise InstallError("lock entry has no commit to restore")
+    assert commit is not None  # ReviewerLockEntry requires a commit for every git source
     with checkout(url, commit) as root:
         yield root
 
 
 def _restore_one(
-    scope: Scope, entry: ReviewerLockEntry, name: str, root: Path, settings: Settings
+    scope: Scope,
+    entry: ReviewerLockEntry,
+    name: str,
+    root: Path,
+    settings: Settings,
+    *,
+    force: bool,
 ) -> RestoreResult:
     src = _reviewer_src(root, entry.path)
     source_name = entry.source_name or name
@@ -541,7 +584,7 @@ def _restore_one(
             return RestoreResult(
                 name, None, "source content doesn't match the lock hash (run `aeview update`)"
             )
-        _install_from(scope, src, root, name, source_name, settings)
+        _install_from(scope, src, root, name, source_name, settings, entry=entry, force=force)
     except INSTALL_ERRORS as exc:
         return RestoreResult(name, None, str(exc))
     return RestoreResult(name, "restored")
@@ -575,7 +618,7 @@ def remove_one(scope: Scope, lock: ReviewerLock, name: str) -> None:
     target = _target(scope, name)
     if target.exists():
         # Swap aside first so a crash mid-delete can't leave a half-deleted, still-discoverable dir.
-        aside = scope.reviewers_dir / f".{name}.tmp-{uuid.uuid4().hex[:8]}"
+        aside = _txn_dir(scope, name, "tmp")
         os.replace(target, aside)
         shutil.rmtree(aside, ignore_errors=True)
     del lock.reviewers[name]

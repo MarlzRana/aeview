@@ -1489,7 +1489,7 @@ def _add_into(
         failed = False
         for item in items:
             try:
-                installer.add_one(scope, lock, tree, item, settings)
+                installer.add_one(scope, lock, tree, item, settings, force=force)
             except installer.INSTALL_ERRORS as exc:
                 failed = True
                 _warn(f"{item.name}: {exc}")

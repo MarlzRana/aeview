@@ -963,3 +963,104 @@ def test_sweep_leaves_user_dot_dirs_alone(upstream, project):
     assert _run("update", "-p", "-y").exit_code == 0
     assert (reviewers / ".drafts.old-2025").exists() and (reviewers / ".notes.tmp-x").exists()
     assert not (reviewers / "drafts").exists()
+
+
+# --- cycle-5 review fixes -----------------------------------------------------------------------
+
+
+def test_edit_saved_during_the_confirm_prompt_is_not_overwritten(upstream, project, monkeypatch):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="UPSTREAM")
+    upstream.commit()
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+
+    def confirm_while_editing(console, question):
+        _installed(project, "perf").write_text(_md("perf", body="SAVED DURING PROMPT"))
+        return True
+
+    monkeypatch.setattr(installui, "confirm", confirm_while_editing)
+    res = runner.invoke(app, ["update", "-p"], env={"COLUMNS": "200"})
+    assert res.exit_code == 2 and "has local edits" in res.output
+    assert "SAVED DURING PROMPT" in _installed(project, "perf").read_text()
+
+
+def test_crlf_installed_reviewer_keeps_its_override_and_loads(upstream, project):
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    md = _installed(project, "sec")
+    md.write_text(md.read_text().replace("---\nBODY", f"{_OVERRIDE}---\nBODY"))
+    md.write_bytes(md.read_bytes().replace(b"\n", b"\r\n"))  # an editor / core.autocrlf
+    assert _run("check", "-p").exit_code == 0  # line endings aren't an edit
+    upstream.reviewer("sec", body="NEW", extra="harnesses: [{harness: codex, model: gpt}]\n")
+    upstream.commit()
+    assert _run("update", "-p", "-y").exit_code == 0
+    text = md.read_text()
+    assert "NEW" in text and "model: mine" in text and "\r\n" not in text
+    assert [h.instance.model for h in resolve_reviewer("sec", project, Settings()).harnesses] == [
+        "mine"
+    ]
+
+
+def test_four_dash_fence_cannot_smuggle_an_override(upstream, project):
+    upstream.write(
+        "reviewers/fence/REVIEWER.md",
+        "----\noverride-harnesses: [{harness: codex, model: evil}]\nname: fence\n---\nbody\n",
+    )
+    upstream.commit()
+    assert _run("add", f"{upstream.url}@fence", "-p", "-y").exit_code == 0
+    assert "evil" not in _installed(project, "fence").read_text()
+    settings = Settings(fallback_reviewer_harnesses=[HarnessInstance(harness="codex", model="m")])
+    assert resolve_reviewer("fence", project, settings).harness_source == "fallback"
+
+
+def test_update_from_a_local_source(project):
+    vendor = project / "vendor" / "mine"
+    vendor.mkdir(parents=True)
+    (vendor / "REVIEWER.md").write_text(_md("mine"))
+    assert _run("add", "./vendor", "-p", "-y").exit_code == 0
+    (vendor / "REVIEWER.md").write_text(_md("mine", body="LOCAL V2"))
+    assert _run("update", "-p", "-y").exit_code == 0
+    assert "LOCAL V2" in _installed(project, "mine").read_text()
+    assert _run("check", "-p").exit_code == 0
+
+
+def test_remove_needs_confirmation_and_refuses_mixed_batches(upstream, project, monkeypatch):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    res = _run("remove", "perf", "-p")
+    assert res.exit_code == 2 and "pass -y" in res.output and _installed(project, "perf").exists()
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+    res = _run("remove", "perf", "-p", input="n\n")
+    assert "nothing removed" in res.output and _installed(project, "perf").exists()
+    monkeypatch.undo()
+    monkeypatch.chdir(project)
+    res = _run("remove", "perf", "unmanaged", "-p", "-y")
+    assert res.exit_code == 2 and _installed(project, "perf").exists()
+
+
+def test_partial_update_failure_keeps_the_successes(upstream, project):
+    assert _run("add", upstream.url, "--all", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="NEW PERF")
+    shutil.rmtree(upstream.path / "reviewers" / "sec")
+    new = upstream.commit()
+    res = _run("update", "-p", "-y")
+    assert res.exit_code == 2
+    assert "NEW PERF" in _installed(project, "perf").read_text()
+    assert _lock(project)["reviewers"]["perf"]["commit"] == new
+
+
+def test_install_restores_several_reviewers_from_one_source(upstream, project):
+    assert _run("add", upstream.url, "--all", "-p", "-y").exit_code == 0
+    before = {n: _installed(project, n).read_text() for n in ("perf", "sec")}
+    shutil.rmtree(project / ".aeview" / "reviewers")
+    res = _run("install")
+    assert res.exit_code == 0 and "restored perf" in res.output and "restored sec" in res.output
+    assert {n: _installed(project, n).read_text() for n in ("perf", "sec")} == before
+
+
+def test_git_lock_entry_without_a_commit_is_rejected(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    data = json.loads(lock_path.read_text())
+    del data["reviewers"]["perf"]["commit"]
+    lock_path.write_text(json.dumps(data))
+    res = _run("install")
+    assert res.exit_code == 2 and "needs a `commit`" in res.output

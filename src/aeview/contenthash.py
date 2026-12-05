@@ -16,13 +16,12 @@ from pathlib import Path
 
 import yaml
 
+from .config import frontmatter_span
 from .resolve import REVIEWER_FILE
 
 OVERRIDE_KEY = "override-harnesses"
 EXCLUDED_DIRS = frozenset({".git", "__pycache__"})
 EXCLUDED_FILES = frozenset({".DS_Store"})
-_FENCE_OPEN = "---\n"
-_FENCE_CLOSE = "\n---"
 
 
 class ReviewerFilesError(Exception):
@@ -36,13 +35,17 @@ class FrontmatterLayoutError(ValueError):
 
 
 def _front_bounds(text: str) -> tuple[int, int] | None:
-    """Char offsets [start, end) of the frontmatter body, mirroring `config.split_frontmatter`."""
-    if not text.startswith(_FENCE_OPEN):
-        return None
-    end = text.find(_FENCE_CLOSE, len(_FENCE_OPEN) - 1)
-    if end == -1:
-        return None
-    return len(_FENCE_OPEN), end + 1  # keep the frontmatter's own trailing newline inside it
+    """Offsets [start, end) of the frontmatter, including its trailing newline. Taken from the
+    loader's own `frontmatter_span`, so a strip can never miss a block the loader then reads (a
+    `----` fence, an empty first block). Callers pass LF text (`_lf`)."""
+    span = frontmatter_span(text)
+    return None if span is None else (span[0], span[1] + 1)
+
+
+def _lf(text: str) -> str:
+    """CRLF -> LF. Rewrites work on LF text — as the hash does — so an editor or `core.autocrlf`
+    turning a reviewer into CRLF can't hide its override from the strip/carry."""
+    return text.replace("\r\n", "\n")
 
 
 def _key_spans(front: str, key_name: str) -> list[tuple[int, int]]:
@@ -79,7 +82,8 @@ def _is_filler(line: str) -> bool:
 
 
 def _split_override(text: str) -> tuple[str, str]:
-    """(text without any override block, the removed block lines joined) — both "" when absent."""
+    """(LF text without any override block, the removed block lines joined; "" when absent)."""
+    text = _lf(text)
     bounds = _front_bounds(text)
     if bounds is None:
         return text, ""
@@ -144,6 +148,7 @@ def splice_override(text: str, block: str) -> str:
 def set_name(text: str, name: str) -> str:
     """The REVIEWER.md text with its top-level `name:` replaced (for `add --rename`). Quoted so a
     YAML-1.1 keyword name (`yes`, `null`) stays a string."""
+    text = _lf(text)
     bounds = _front_bounds(text)
     if bounds is None:
         raise FrontmatterLayoutError("REVIEWER.md has no frontmatter to rename")

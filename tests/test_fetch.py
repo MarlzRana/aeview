@@ -155,3 +155,14 @@ def test_ssh_runs_in_batch_mode_unless_the_user_configured_ssh(monkeypatch):
     monkeypatch.setenv("GIT_SSH_COMMAND", "my-ssh")
     assert fetch._git_env()["GIT_SSH_COMMAND"] == "my-ssh"
     fetch._user_ssh_command.cache_clear()
+
+
+def test_a_configured_core_ssh_command_is_respected(monkeypatch):
+    from aeview.process import ProcResult
+
+    fetch._user_ssh_command.cache_clear()
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.delenv("GIT_SSH", raising=False)
+    monkeypatch.setattr(fetch, "run_sync", lambda *a, **k: ProcResult(0, "my-ssh\n", ""))
+    assert "GIT_SSH_COMMAND" not in fetch._git_env()
+    fetch._user_ssh_command.cache_clear()

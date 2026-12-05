@@ -55,6 +55,21 @@ _GH = "https://github.com/o/r.git"
             "ssh://git@host:7999/g/r.git",
             ParsedSource("git", "ssh://git@host:7999/g/r.git", "ssh://git@host:7999/g/r.git"),
         ),
+        ("https://github.com/o/r#v1.2.0", ParsedSource("github", _GH, "o/r", ref="v1.2.0")),
+        (
+            "https://git.example.com/g/r.git#dev",
+            ParsedSource(
+                "git", "https://git.example.com/g/r.git", "https://git.example.com/g/r.git", "dev"
+            ),
+        ),
+        (
+            "o/r/catalog#feat/x",
+            ParsedSource("github", _GH, "o/r", ref="feat/x", subpath="catalog"),
+        ),
+        (
+            "https://github.com/o/r/tree/feat/x/dir",  # /tree/ refs are one segment
+            ParsedSource("github", _GH, "o/r", ref="feat", subpath="x/dir"),
+        ),
         (
             "https://git.example.com/g/r.git",
             ParsedSource(
