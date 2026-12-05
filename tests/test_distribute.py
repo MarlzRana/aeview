@@ -355,9 +355,9 @@ def test_deleting_the_lock_entry_makes_it_yours(upstream, project):
 def test_sweep_recovers_a_crashed_swap(upstream, project):
     assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
     reviewers = project / ".aeview" / "reviewers"
-    (reviewers / "perf").rename(reviewers / ".perf.old-dead")  # crash between the two renames
-    (reviewers / ".sec.tmp-dead").mkdir()
-    (reviewers / ".sec.tmp-dead" / "REVIEWER.md").write_text(_md("sec"))
+    (reviewers / "perf").rename(reviewers / ".perf.old-deadbeef")  # crash between the two renames
+    (reviewers / ".sec.tmp-deadbeef").mkdir()
+    (reviewers / ".sec.tmp-deadbeef" / "REVIEWER.md").write_text(_md("sec"))
     assert _run("update", "-p", "-y").exit_code == 0
     assert _installed(project, "perf").exists()
     assert sorted(p.name for p in reviewers.iterdir()) == ["perf"]
@@ -472,7 +472,7 @@ def test_update_confirm_renders_an_unparseable_upstream(upstream, project, monke
     upstream.write("reviewers/perf/REVIEWER.md", "---\nname: [unclosed\n---\nx\n")
     upstream.commit()
     monkeypatch.setattr(installui, "interactive", lambda: True)
-    res = _run("update", "-p", input="n\n")
+    res = runner.invoke(app, ["update", "-p"], input="n\n", env={"COLUMNS": "200"})
     assert res.exception is None or isinstance(res.exception, SystemExit), res.output
     assert "invalid REVIEWER.md" in res.output
 
@@ -587,7 +587,7 @@ def test_crash_between_swap_and_lock_write_rolls_back(upstream, project):
     reviewers = project / ".aeview" / "reviewers"
     # The state a SIGKILL leaves after the swap but before the lock write: new files in place,
     # the locked content swapped aside, the lock still on the old hash.
-    shutil.copytree(reviewers / "perf", reviewers / ".perf.old-dead")
+    shutil.copytree(reviewers / "perf", reviewers / ".perf.old-deadbeef")
     _installed(project, "perf").write_text(_md("perf", body="HALF-APPLIED"))
     assert _run("check", "-p").exit_code == 1  # read-only: no recovery yet
     assert _run("update", "-p", "-y").exit_code == 0
@@ -703,6 +703,7 @@ def test_force_replaces_an_unreadable_installed_reviewer(upstream, project):
         ("path", "../outside", "unsafe path"),
         ("path", "/etc", "unsafe path"),
         ("url", "ext::sh -c touch% /tmp/pwned", "unsupported url"),
+        ("path", "..\\..\\etc", "unsafe path"),
     ],
 )
 def test_lock_with_unsafe_path_or_url_is_rejected(upstream, project, field, value, message):
@@ -792,3 +793,173 @@ def test_new_commit_is_only_set_when_upstream_moved(upstream, project):
     _installed(project, "perf").write_text(_md("perf", body="EDIT"))
     row = json.loads(_run("check", "-p", "--json").output)[0]
     assert row["status"] == "modified" and row["new_commit"] is None
+
+
+# --- cycle-4 review fixes -----------------------------------------------------------------------
+
+
+def test_forced_reset_and_restore_need_confirmation(upstream, project, monkeypatch):
+    assert _run("add", upstream.url, "--all", "-p", "-y").exit_code == 0
+    _installed(project, "perf").write_text(_md("perf", body="EDIT"))
+    shutil.rmtree(_installed(project, "sec").parent)
+    res = _run("update", "-p", "--force")  # no -y, no TTY: refused before touching anything
+    assert res.exit_code == 2 and "pass -y" in res.output
+    assert "EDIT" in _installed(project, "perf").read_text()
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+    res = runner.invoke(app, ["update", "-p", "--force"], input="n\n", env={"COLUMNS": "200"})
+    assert "reset (discards local edits)" in res.output and "restore (missing)" in res.output
+    assert "EDIT" in _installed(project, "perf").read_text()
+    assert not _installed(project, "sec").exists()
+
+
+def test_branch_ref_is_locked_and_followed(upstream, project):
+    upstream._git("checkout", "-q", "-b", "dev")
+    upstream.reviewer("perf", body="DEV")
+    upstream.commit()
+    upstream._git("checkout", "-q", "main")
+    assert _run("add", f"{upstream.url}#dev@perf", "-p", "-y").exit_code == 0
+    assert _lock(project)["reviewers"]["perf"]["ref"] == "dev"
+    assert "DEV" in _installed(project, "perf").read_text()
+    upstream.reviewer("perf", body="MAIN MOVED")
+    upstream.commit()
+    assert _run("check", "-p").exit_code == 0  # main moved, dev didn't
+    upstream._git("checkout", "-q", "dev")
+    upstream.reviewer("perf", body="DEV MOVED")
+    dev = upstream.commit()
+    assert _run("update", "-p", "-y").exit_code == 0
+    assert "DEV MOVED" in _installed(project, "perf").read_text()
+    assert _lock(project)["reviewers"]["perf"]["commit"] == dev
+
+
+def test_huge_trees_are_refused_without_full_enumeration(upstream, project, monkeypatch):
+    from aeview import contenthash, installer
+
+    monkeypatch.setattr(installer, "MAX_REVIEWER_FILES", 3)
+    for i in range(10):
+        upstream.write(f"reviewers/perf/d{i}/f.md", "x")
+    upstream.commit()
+    scanned: list[str] = []
+    real_scandir = contenthash.os.scandir
+
+    def counting_scandir(path):
+        scanned.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(contenthash.os, "scandir", counting_scandir)
+    res = _run("add", f"{upstream.url}@perf", "-p", "-y")
+    assert res.exit_code == 2 and "(limit 3)" in res.output
+    assert sum("/reviewers/perf/d" in d for d in scanned) < 10  # stopped before walking them all
+
+
+def test_local_lock_url_cannot_escape_the_scope(project):
+    vendor = project / "vendor" / "mine"
+    vendor.mkdir(parents=True)
+    (vendor / "REVIEWER.md").write_text(_md("mine"))
+    assert _run("add", "./vendor", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    data = json.loads(lock_path.read_text())
+    data["reviewers"]["mine"]["url"] = "../../.ssh"
+    lock_path.write_text(json.dumps(data))
+    res = _run("check", "-p")
+    assert res.exit_code == 2 and "unsafe local url" in res.output
+
+
+def test_non_utf8_reviewer_md_is_invalid_not_a_crash(project):
+    solo = project.parent / "solo"
+    solo.mkdir()
+    (solo / "REVIEWER.md").write_bytes(b"---\nname: solo\n---\n\xff\xfe\n")
+    res = _run("add", str(solo), "--list")
+    assert res.exception is None or isinstance(res.exception, SystemExit), res.output
+    assert "INVALID" in res.output
+
+
+def test_auto_activate_paths_are_disclosed_on_add_and_update(upstream, project, monkeypatch):
+    upstream.reviewer("auto", extra='auto-activate-paths: ["src/a/**", "src/b/**"]\n')
+    upstream.commit()
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+    res = runner.invoke(
+        app, ["add", f"{upstream.url}@auto", "-p"], input="y\n", env={"COLUMNS": "200"}
+    )
+    assert res.exit_code == 0, res.output
+    assert "src/a/**" in res.output and "src/b/**" in res.output
+    assert "src/a/**src/b/**" not in res.output  # one glob per line
+    assert "run on a bare `aeview run`" in res.output
+    upstream.reviewer("auto", extra='auto-activate-paths: ["**"]\n')
+    upstream.commit()
+    res = runner.invoke(app, ["update", "-p"], input="n\n", env={"COLUMNS": "200"})
+    assert "changed:" in res.output and "**" in res.output
+
+
+def test_install_restores_a_renamed_reviewer(upstream, project):
+    assert _run("add", f"{upstream.url}@sec", "--rename", "my-sec", "-p", "-y").exit_code == 0
+    shutil.rmtree(_installed(project, "my-sec").parent)
+    assert _run("install").exit_code == 0
+    assert 'name: "my-sec"' in _installed(project, "my-sec").read_text()
+
+
+def test_git_subpath_and_single_reviewer_roots_lock_their_path(upstream, project, monkeypatch):
+    from aeview import cli
+    from aeview.sources import ParsedSource
+
+    nested = ParsedSource("git", upstream.url, upstream.url, subpath="catalog/python")
+    monkeypatch.setattr(cli, "parse_source", lambda raw, cwd: nested)
+    assert _run("add", "ignored", "-p", "-y").exit_code == 0
+    assert _lock(project)["reviewers"]["idioms"]["path"] == "catalog/python/idioms"
+    monkeypatch.undo()
+    monkeypatch.chdir(project)
+    solo = Upstream(project.parent / "solo")
+    solo.write("REVIEWER.md", _md("solo"))
+    solo.commit()
+    assert _run("add", solo.url, "-p", "-y").exit_code == 0
+    assert _lock(project)["reviewers"]["solo"]["path"] == "."
+    shutil.rmtree(project / ".aeview" / "reviewers")
+    assert _run("install").exit_code == 0
+    assert _installed(project, "idioms").exists() and _installed(project, "solo").exists()
+
+
+@pytest.mark.parametrize("name", ["all", "foo/bar", ""])
+def test_rename_rejects_reserved_or_unsafe_names(upstream, project, name):
+    res = _run("add", f"{upstream.url}@sec", "--rename", name, "-p", "-y")
+    assert res.exit_code == 2 and "invalid --rename" in res.output
+    assert not (project / ".aeview").exists()
+
+
+def test_lock_entries_are_written_sorted(upstream, project):
+    upstream.reviewer("zeta")
+    upstream.reviewer("alpha")
+    upstream.commit()
+    for name in ("zeta", "sec", "alpha"):
+        assert _run("add", f"{upstream.url}@{name}", "-p", "-y").exit_code == 0
+    raw = (project / ".aeview" / "reviewers-lock.json").read_text()
+    assert list(json.loads(raw)["reviewers"]) == ["alpha", "sec", "zeta"]
+
+
+def test_partial_add_failure_keeps_the_successes(upstream, project, monkeypatch):
+    from aeview import installer
+
+    upstream.write("reviewers/perf/big.md", "x" * 5000)
+    upstream.commit()
+    monkeypatch.setattr(installer, "MAX_REVIEWER_BYTES", 1000)
+    res = _run("add", upstream.url, "--all", "-p", "-y")
+    assert res.exit_code == 2 and "perf" in res.output
+    assert _installed(project, "sec").exists() and not _installed(project, "perf").exists()
+    assert set(_lock(project)["reviewers"]) == {"sec"}
+
+
+def test_update_dedupes_repeated_names(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="NEW")
+    upstream.commit()
+    res = _run("update", "perf", "perf", "-p", "-y")
+    assert res.exit_code == 0 and res.output.count("updated") == 1
+
+
+def test_sweep_leaves_user_dot_dirs_alone(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    reviewers = project / ".aeview" / "reviewers"
+    for name in (".drafts.old-2025", ".notes.tmp-x"):
+        (reviewers / name).mkdir()
+        (reviewers / name / "REVIEWER.md").write_text(_md("drafts"))
+    assert _run("update", "-p", "-y").exit_code == 0
+    assert (reviewers / ".drafts.old-2025").exists() and (reviewers / ".notes.tmp-x").exists()
+    assert not (reviewers / "drafts").exists()

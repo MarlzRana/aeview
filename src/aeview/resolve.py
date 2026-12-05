@@ -144,9 +144,10 @@ def parse_reviewer(path: Path) -> tuple[ReviewerFrontMatter, str]:
     """Parse a REVIEWER.md into its validated frontmatter + body."""
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        # Discovery passed is_file(), but the file can be unreadable at read time (mode 000, or
-        # removed in the gap). Normalize to ResolveError so the sweep + `reviewers` stay resilient.
+    except (OSError, UnicodeDecodeError) as exc:
+        # Discovery passed is_file(), but the file can be unreadable at read time (mode 000,
+        # removed in the gap, or not UTF-8). Normalize to ResolveError so the sweep + `reviewers`
+        # stay resilient.
         raise ResolveError(f"{path} could not be read: {exc}") from exc
     front, body = split_frontmatter(text)
     if front is None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import sys
 from pathlib import Path
+from typing import Literal
 
 from rich.console import Console
 from rich.panel import Panel
@@ -20,7 +21,7 @@ from rich.text import Text
 from .catalog import Candidate, Catalog
 from .config import HarnessInstance
 from .contenthash import ReviewerFilesError, reviewer_files
-from .installer import AddItem, EntryStatus, SourceTree
+from .installer import MAX_REVIEWER_FILES, AddItem, EntryStatus, SourceTree, update_action
 from .lockfile import Scope, ScopeKind
 from .resolve import REVIEWER_FILE, ResolveError, ReviewerFrontMatter, parse_reviewer
 
@@ -146,20 +147,25 @@ def _harness_cell(item: AddItem, scope: Scope, front: ReviewerFrontMatter) -> Te
     return cell
 
 
+def _lines(values: list[str]) -> Text:
+    """One sanitized line per value — `safe` strips newlines, so join *after* sanitizing."""
+    return Text("\n").join(safe(v) for v in values) if values else Text("—", style="dim")
+
+
 def _auto_cell(globs: list[str] | None) -> Text:
-    if not globs:
-        return Text("—", style="dim")
-    cell = safe("\n".join(globs))
-    cell.stylize("yellow")
+    cell = _lines(globs or [])
+    if globs:
+        cell.stylize("yellow")
     return cell
 
 
 def _files_cell(item: AddItem, tree: SourceTree) -> Text:
     try:
-        files = reviewer_files(item.candidate.path, tree.root)
+        files = reviewer_files(item.candidate.path, tree.root, max_files=MAX_REVIEWER_FILES)
         size = sum(path.stat().st_size for _, path in files)
     except ReviewerFilesError, OSError:
-        return Text("unreadable", style="red")  # the install step reports the cause per reviewer
+        # Too many files, or unreadable; the install step reports the cause per reviewer.
+        return Text("too many / unreadable", style="red")
     return Text(f"{len(files)} ({size / 1024:.1f} KB)")
 
 
@@ -201,21 +207,33 @@ def render_add_summary(
     console.print(f"Target: {scope.label}")
 
 
-def _changed(old: str, new: str) -> Text:
-    return Text.assemble(("changed: ", "bold yellow"), safe(old), " -> ", safe(new))
+def _changed(old: Text, new: Text) -> Text:
+    return Text.assemble(("changed: ", "bold yellow"), old, " -> ", new)
 
 
-def render_update_summary(console: Console, changed: list[EntryStatus], scope: Scope) -> None:
-    """What an update will change — above all any `harnesses:`/auto-run change, since an upstream
-    swapping the model a reviewer runs on is exactly what the user must get to see."""
+_ACTION_LABEL = {
+    "update": Text("update"),
+    "restore": Text("restore (missing)"),
+    "reset": Text("reset (discards local edits)", style="red"),
+}
+
+
+def render_update_summary(
+    console: Console, replacing: list[EntryStatus], scope: Scope, *, force: bool
+) -> None:
+    """Every reviewer an update will replace, and how — above all any `harnesses:`/auto-run
+    change, since an upstream swapping the model a reviewer runs on is exactly what the user must
+    get to see."""
     table = Table(title=f"Updates for {scope.label}", title_justify="left")
     table.add_column("Reviewer")
+    table.add_column("Action")
     table.add_column("Commit")
     table.add_column("Harnesses")
     table.add_column("Auto-runs on")
-    for st in changed:
-        old_commit = (st.entry.commit or "")[:7] or "—"
-        new_commit = (st.new_commit or "")[:7] or "local"
+    for st in replacing:
+        action = update_action(st, force=force)
+        old_commit = (st.entry.commit or "")[:7] or "local"
+        new_commit = (st.new_commit or st.entry.commit or "")[:7] or "local"
         new = _front(st.upstream_src.src / REVIEWER_FILE) if st.upstream_src else None
         old = _front(scope.reviewers_dir / st.name / REVIEWER_FILE)
         if new is None:
@@ -226,23 +244,43 @@ def render_update_summary(console: Console, changed: list[EntryStatus], scope: S
             if old is not None:
                 old_h, old_paths = _harness_list(old.harnesses), old.auto_activate_paths or []
                 if old_h != new_h:
-                    harnesses = _changed(old_h, new_h)
+                    harnesses = _changed(safe(old_h), safe(new_h))
                 if old_paths != new_paths:
-                    auto = _changed("\n".join(old_paths) or "—", "\n".join(new_paths) or "—")
-        if st.local == "modified":
-            harnesses.append("\nlocal edits (needs --force)", style="red")
-        table.add_row(safe(st.name), f"{old_commit} -> {new_commit}", harnesses, auto)
+                    auto = _changed(_lines(old_paths), _lines(new_paths))
+        commit = old_commit if old_commit == new_commit else f"{old_commit} -> {new_commit}"
+        label = _ACTION_LABEL[action] if action else Text("—", style="dim")
+        table.add_row(safe(st.name), label, commit, harnesses, auto)
     console.print(table)
 
 
-_STATUS_STYLE = {
-    "up-to-date": "green",
+# The `status` of `check --json` (a machine-facing contract) and the table's label.
+StatusLabel = Literal[
+    "updated",
+    "error",
+    "unreachable",
+    "invalid upstream",
+    "gone upstream",
+    "missing",
+    "modified",
+    "modified + update available",
+    "update available",
+    "up-to-date",
+]
+_STATUS_STYLE: dict[StatusLabel, str] = {
     "updated": "green",
+    "error": "red",
+    "unreachable": "red",
+    "invalid upstream": "red",
+    "gone upstream": "red",
+    "missing": "red",
+    "modified": "red",
+    "modified + update available": "red",
     "update available": "yellow",
+    "up-to-date": "green",
 }
 
 
-def status_label(st: EntryStatus) -> str:
+def status_label(st: EntryStatus) -> StatusLabel:
     """One label per entry. An apply outcome (updated / error) wins, then why upstream couldn't
     be compared, then the local state, then whether there's an update."""
     if st.updated:
@@ -258,7 +296,7 @@ def status_label(st: EntryStatus) -> str:
     if st.local == "missing":
         return "missing"
     if st.local == "modified":
-        return "modified" + (" + update available" if st.upstream == "changed" else "")
+        return "modified + update available" if st.upstream == "changed" else "modified"
     if st.upstream == "changed":
         return "update available"
     return "up-to-date"
@@ -272,7 +310,7 @@ def render_statuses(console: Console, rows: list[tuple[Scope, EntryStatus]]) -> 
     table.add_column("Status")
     for scope, st in rows:
         label = status_label(st)
-        style = _STATUS_STYLE.get(label.split(" + ")[0], "red")
+        style = _STATUS_STYLE[label]
         source = st.entry.source + (f"@{st.entry.commit[:7]}" if st.entry.commit else "")
         status = Text(label, style=style)
         if st.detail:

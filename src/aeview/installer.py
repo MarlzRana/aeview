@@ -11,6 +11,7 @@ the user's own (untracked), which aeview then never touches.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -23,6 +24,7 @@ from typing import Literal, NamedTuple
 from .catalog import Candidate
 from .config import Settings
 from .contenthash import (
+    FrontmatterLayoutError,
     ReviewerFilesError,
     extract_override,
     hash_reviewer_dir,
@@ -56,7 +58,17 @@ class InstallError(Exception):
 
 
 # Everything a single reviewer's install can raise; callers report it per reviewer and go on.
-INSTALL_ERRORS = (InstallError, ReviewerFilesError, ResolveError, OSError, ValueError)
+INSTALL_ERRORS = (
+    InstallError,
+    ReviewerFilesError,
+    ResolveError,
+    FrontmatterLayoutError,
+    OSError,
+    UnicodeDecodeError,
+)
+# The only dot-dirs aeview creates in a reviewers dir (`_stage` / `_swap_in` / `remove_one`):
+# `sweep` touches nothing else, so a user's own `.drafts.old-2025` is left alone.
+_TXN_DIR = re.compile(r"\.([A-Za-z0-9_-]+)\.(tmp|old)-[0-9a-f]{8}")
 
 
 def _target(scope: Scope, name: str) -> Path:
@@ -97,9 +109,10 @@ def _materialize(
     src: Path, root: Path, dest: Path, name: str, source_name: str, override: str
 ) -> None:
     """Write the installed form of reviewer `src` (contained in `root`) into the new dir `dest`."""
-    files = reviewer_files(src, root)
-    if len(files) > MAX_REVIEWER_FILES:
-        raise InstallError(f"{source_name} has {len(files)} files (limit {MAX_REVIEWER_FILES})")
+    try:
+        files = reviewer_files(src, root, max_files=MAX_REVIEWER_FILES)
+    except ReviewerFilesError as exc:
+        raise InstallError(str(exc)) from exc
     total = sum(path.stat().st_size for _, path in files)
     if total > MAX_REVIEWER_BYTES:
         raise InstallError(f"{source_name} is {total} bytes (limit {MAX_REVIEWER_BYTES})")
@@ -133,7 +146,7 @@ def _swap_in(scope: Scope, name: str, staged: Path) -> None:
 def _hash_or_none(path: Path) -> str | None:
     try:
         return hash_reviewer_dir(path)
-    except ReviewerFilesError, ValueError:
+    except ReviewerFilesError, FrontmatterLayoutError, OSError:
         return None
 
 
@@ -145,14 +158,12 @@ def sweep(scope: Scope, lock: ReviewerLock) -> None:
     if not scope.reviewers_dir.is_dir():
         return
     for child in sorted(scope.reviewers_dir.iterdir()):
-        if not child.name.startswith("."):
+        if (m := _TXN_DIR.fullmatch(child.name)) is None:
             continue
-        if ".tmp-" in child.name:
+        name, kind = m[1], m[2]
+        if kind == "tmp":
             shutil.rmtree(child, ignore_errors=True)
             continue
-        if ".old-" not in child.name:
-            continue
-        name = child.name[1:].split(".old-")[0]
         target = scope.reviewers_dir / name
         entry = lock.reviewers.get(name)
         rollback = not target.exists() or (
@@ -179,7 +190,7 @@ def _install_from(
     existing = _target(scope, name) / REVIEWER_FILE
     try:
         override = extract_override(existing.read_text(encoding="utf-8"))
-    except OSError, ValueError:
+    except OSError, UnicodeDecodeError, FrontmatterLayoutError:
         # Missing, unreadable, or a layout we can't safely cut an override from: there's no
         # override to carry, and only a forced (or missing-copy) replace gets here.
         override = ""
@@ -352,6 +363,7 @@ class EntryStatus:
 def select_entries(lock: ReviewerLock, names: list[str] | None) -> list[str]:
     if not names:
         return sorted(lock.reviewers)
+    names = list(dict.fromkeys(names))
     unknown = [n for n in names if n not in lock.reviewers]
     if unknown:
         raise InstallError(f"not installed by aeview here: {', '.join(unknown)}")
@@ -415,6 +427,22 @@ def _assess(group: list[EntryStatus], root: Path, commit: str | None) -> None:
             continue
         st.upstream = "changed" if changed else "current"
         st.upstream_src = Upstream(src, root, commit)
+
+
+UpdateAction = Literal["update", "restore", "reset"]
+
+
+def update_action(st: EntryStatus, *, force: bool) -> UpdateAction | None:
+    """What `apply_update` will do to `st`'s files, or None when it leaves them alone: install a
+    changed upstream, restore a missing copy, or (forced) reset a modified one — each a
+    replacement the user must get to confirm."""
+    if st.upstream_src is None:
+        return None
+    if st.local == "missing":
+        return "restore"
+    if st.local == "modified":
+        return "reset" if force else None
+    return "update" if st.upstream == "changed" else None
 
 
 def apply_update(

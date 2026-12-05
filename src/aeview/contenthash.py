@@ -146,22 +146,25 @@ def set_name(text: str, name: str) -> str:
     YAML-1.1 keyword name (`yes`, `null`) stays a string."""
     bounds = _front_bounds(text)
     if bounds is None:
-        raise ValueError("REVIEWER.md has no frontmatter to rename")
+        raise FrontmatterLayoutError("REVIEWER.md has no frontmatter to rename")
     start, end = bounds
     spans = _key_spans(text[start:end], "name")
     if len(spans) != 1:
-        raise ValueError("REVIEWER.md has no single top-level name: to rename")
+        raise FrontmatterLayoutError("REVIEWER.md has no single top-level name: to rename")
     lines = text[start:end].split("\n")
     lo, hi = spans[0]
     lines[lo:hi] = [f'name: "{name}"']
     return text[:start] + "\n".join(lines) + text[end:]
 
 
-def reviewer_files(reviewer_dir: Path, root: Path) -> list[tuple[str, Path]]:
+def reviewer_files(
+    reviewer_dir: Path, root: Path, max_files: int | None = None
+) -> list[tuple[str, Path]]:
     """Every file an install copies (and the hash covers): `(posix relpath, real path)`, sorted by
     UTF-8 path bytes. Symlinks are followed only when they resolve inside `root` (the checkout, or
     the reviewer dir itself once installed) — anything else is skipped so a hostile source can't
-    pull `~/.ssh/...` into the copy."""
+    pull `~/.ssh/...` into the copy. With `max_files`, the walk stops as soon as it's exceeded,
+    so a huge tree is refused without being enumerated."""
     real_root = root.resolve()
     out: list[tuple[str, Path]] = []
 
@@ -186,6 +189,10 @@ def reviewer_files(reviewer_dir: Path, root: Path) -> list[tuple[str, Path]]:
                     walk(Path(entry.path), f"{child_rel}/", ancestors)
             elif real.is_file() and entry.name not in EXCLUDED_FILES:
                 out.append((child_rel, real))
+                if max_files is not None and len(out) > max_files:
+                    raise ReviewerFilesError(
+                        f"{reviewer_dir.name} has more than {max_files} files (limit {max_files})"
+                    )
 
     walk(reviewer_dir, "", frozenset())
     out.sort(key=lambda item: item[0].encode("utf-8"))

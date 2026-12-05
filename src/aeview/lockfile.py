@@ -82,6 +82,14 @@ def read_lock(scope: Scope) -> ReviewerLock:
             raise LockError(f"{scope.lock_path}: '{name}' has an unsafe path {entry.path!r}")
         if entry.source_type != "local" and not entry.url.startswith(_GIT_URL_PREFIXES):
             raise LockError(f"{scope.lock_path}: '{name}' has an unsupported url {entry.url!r}")
+        # A local url is relative to the scope root only when `add` found it inside; `..` would
+        # point a committed lock at the rest of the machine (absolute stays the explicit form).
+        if (
+            entry.source_type == "local"
+            and not entry.url.startswith("/")
+            and (".." in PurePosixPath(entry.url).parts or "\\" in entry.url)
+        ):
+            raise LockError(f"{scope.lock_path}: '{name}' has an unsafe local url {entry.url!r}")
     return lock
 
 

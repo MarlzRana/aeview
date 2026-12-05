@@ -1572,11 +1572,11 @@ def update(
             typer.echo(f"no installed reviewers in {scope.label}")
             return
         with installer.inspected(scope, lock, selected) as statuses:
-            changed = [st for st in statuses if st.upstream == "changed"]
-            if changed and _needs_confirm(yes, "update"):
+            replacing = [st for st in statuses if installer.update_action(st, force=force)]
+            if replacing and _needs_confirm(yes, "update"):
                 console = installui.err()
-                installui.render_update_summary(console, changed, scope)
-                if not installui.confirm(console, f"Update {len(changed)} reviewer(s)?"):
+                installui.render_update_summary(console, replacing, scope, force=force)
+                if not installui.confirm(console, f"Replace {len(replacing)} reviewer(s)?"):
                     typer.echo("nothing updated", err=True)
                     return
             for st in statuses:
