@@ -773,3 +773,22 @@ def test_install_restores_from_a_local_source(project):
     shutil.rmtree(project / "vendor")
     res = _run("install")
     assert res.exit_code == 2 and "is not a directory" in res.output
+
+
+# --- dogfood fixes ------------------------------------------------------------------------------
+
+
+def test_update_reports_the_commit_it_installed(upstream, project):
+    assert _run("add", upstream.url, "--all", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="NEW")
+    new = upstream.commit()
+    res = runner.invoke(app, ["update", "-p", "-y"], env={"COLUMNS": "250"})
+    assert res.exit_code == 0
+    assert res.output.count(f"@{new[:7]}") == 2  # updated perf and commit-bumped sec
+
+
+def test_new_commit_is_only_set_when_upstream_moved(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    _installed(project, "perf").write_text(_md("perf", body="EDIT"))
+    row = json.loads(_run("check", "-p", "--json").output)[0]
+    assert row["status"] == "modified" and row["new_commit"] is None

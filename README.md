@@ -372,7 +372,9 @@ override-harnesses:        # yours — not hashed, kept across updates
 
 `override-harnesses:` wins over `harnesses:`, which wins over `fallbackReviewerHarnesses`. It's
 excluded from the hash (so adding it isn't a local edit), carried into every update, and stripped
-from anything a source ships (a publisher can't pre-set yours).
+from anything a source ships (a publisher can't pre-set yours). It lives in the installed
+`REVIEWER.md`, not the lock — so commit `.aeview/reviewers/` to share it; `aeview install` only
+recreates a missing reviewer from upstream.
 
 ### Publishing reviewers
 

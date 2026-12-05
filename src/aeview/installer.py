@@ -406,7 +406,7 @@ def _assess(group: list[EntryStatus], root: Path, commit: str | None) -> None:
         if src is None:
             st.upstream = "gone"
             continue
-        st.new_commit = commit
+        st.new_commit = commit if commit != st.entry.commit else None
         source_name = st.entry.source_name or st.name
         try:
             changed = _upstream_hash(src, root, st.name, source_name) != st.entry.hash
@@ -431,7 +431,7 @@ def apply_update(
         return
     if st.upstream == "current" and st.local == "ok":
         if up.commit is not None:
-            lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit})
+            st.entry = lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit})
         return
     source_name = st.entry.source_name or st.name
     try:
@@ -440,7 +440,10 @@ def apply_update(
         st.apply_error = str(exc)
         return
     commit = up.commit if up.commit is not None else st.entry.commit
-    lock.reviewers[st.name] = st.entry.model_copy(update={"commit": commit, "hash": digest})
+    # `entry` follows the lock, so what's shown after an update is the commit now installed.
+    st.entry = lock.reviewers[st.name] = st.entry.model_copy(
+        update={"commit": commit, "hash": digest}
+    )
     st.updated, st.local = True, "ok"
 
 
