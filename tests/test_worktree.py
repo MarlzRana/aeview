@@ -127,6 +127,14 @@ def test_recreates_a_worktree_deleted_out_from_under_git(aeview_home, pr_repo):
     assert again == wt and again_sha == sha and wt_head(wt) == sha
 
 
+def test_leaves_the_users_other_missing_worktrees_registered(aeview_home, pr_repo, tmp_path):
+    away = tmp_path / "on-unmounted-volume"
+    git(pr_repo, "worktree", "add", "-q", "--detach", str(away))
+    shutil.rmtree(away)
+    prepare_pr_worktree(pr_repo, "7")
+    assert str(away) in git(pr_repo, "worktree", "list")
+
+
 def test_unknown_pr_fails_with_the_origin_assumption(aeview_home, pr_repo):
     with pytest.raises(ScopeError, match="couldn't fetch PR #8's head from origin"):
         prepare_pr_worktree(pr_repo, "8")
@@ -149,7 +157,7 @@ def test_outside_a_repo_errors(aeview_home, tmp_path):
 # --- aeview run --worktree --------------------------------------------------------------
 
 
-@pytest.mark.parametrize("scope", ["pr", "working-tree", "branch", "pr:abc"])
+@pytest.mark.parametrize("scope", ["pr", "working-tree", "branch", "pr:abc", "pr:١٢"])
 def test_run_worktree_needs_an_explicit_pr_number(aeview_home, pr_repo, monkeypatch, scope):
     monkeypatch.chdir(pr_repo)
     result = CliRunner().invoke(app, ["run", "--scope", scope, "--worktree", "--dry-run"])
@@ -216,3 +224,17 @@ def test_run_worktree_refuses_when_the_pr_head_moved(
     assert result.exit_code == 2
     assert "PR #7 moved while aeview was preparing it" in result.stderr
     assert not cap.exists() and not any(runs_dir().iterdir())
+
+
+def test_run_worktree_refuses_an_unconfirmed_pr_head(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    # `gh pr view` failing leaves the diff unpinned: say so, rather than blame a push race.
+    monkeypatch.setenv("AEVIEW_GH_NO_PR", "1")
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default"]
+    )
+    assert result.exit_code == 2
+    assert "couldn't confirm PR #7's head with gh" in result.stderr
+    assert not any(runs_dir().iterdir())

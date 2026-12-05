@@ -242,14 +242,8 @@ def run(
             # --worktree run can check it against the checked-out commit.
             capture_head=not dry_run,
         )
-        if worktree_sha and not dry_run and plan.bundle.head_sha != worktree_sha:
-            # A push landed around the worktree fetch or the diff, so the reviewers would read
-            # files from a different commit than the diff under review.
-            raise ScopeError(
-                f"PR #{value} moved while aeview was preparing it (worktree at "
-                f"{worktree_sha[:12]}, diff at {(plan.bundle.head_sha or 'a moving head')[:12]}); "
-                "re-run to review the latest head"
-            )
+        if worktree_sha and not dry_run:
+            _require_worktree_head(value, worktree_sha, plan.bundle.head_sha)
         # Resolve (and require an open) PR before the fan-out, so --post-comments fails fast instead
         # of spending a whole panel only to find nowhere to post.
         pr_target = resolve_pr_target(cwd, value) if post_comments else None
@@ -367,6 +361,22 @@ def _worktree_pr_number(stype: str, value: str | None) -> str:
             "Drop --worktree to review from the current checkout."
         )
     return value
+
+
+def _require_worktree_head(number: str | None, worktree_sha: str, diff_sha: str | None) -> None:
+    """Refuse a worktree run unless the diff is pinned to the commit the worktree checked out, so
+    reviewers never read files from a different commit than the diff under review."""
+    if diff_sha is None:
+        # Unpinned: gh failed to read the head, or a push landed while the diff was fetched.
+        raise ScopeError(
+            f"couldn't confirm PR #{number}'s head with gh while fetching its diff (a push may "
+            "have just landed, or check `gh auth status`); re-run"
+        )
+    if diff_sha != worktree_sha:
+        raise ScopeError(
+            f"PR #{number} moved while aeview was preparing it (worktree at {worktree_sha[:12]}, "
+            f"diff at {diff_sha[:12]}); re-run to review the latest head"
+        )
 
 
 def _sweep_stale_progress(target: PrTarget, cwd: Path) -> None:

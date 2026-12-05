@@ -46,8 +46,9 @@ def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
         _git(["checkout", "--quiet", "--force", "--detach", sha], wt)
     else:
         wt.parent.mkdir(parents=True, exist_ok=True)
-        _git(["worktree", "prune"], root)  # forget a registered-but-deleted copy of this path
-        _git(["worktree", "add", "--quiet", "--detach", str(wt), sha], root)
+        # --force replaces a registered-but-deleted copy of this path (and only it; `worktree prune`
+        # would also forget the user's other missing worktrees, e.g. on an unmounted volume).
+        _git(["worktree", "add", "--quiet", "--force", "--detach", str(wt), sha], root)
     return wt, sha
 
 
