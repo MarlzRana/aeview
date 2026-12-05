@@ -106,3 +106,12 @@ def test_unsafe_directory_names_are_invalid(tmp_path):
     _rev(tmp_path / "bad name", name="bad name")
     cat = discover(tmp_path, None, _SETTINGS)
     assert cat.valid == [] and "invalid reviewer name" in (cat.candidates[0].error or "")
+
+
+def test_an_oversized_root_reviewer_md_is_invalid_without_parsing(tmp_path, monkeypatch):
+    from aeview import catalog
+
+    monkeypatch.setattr(catalog, "MAX_REVIEWER_MD_BYTES", 10)
+    _rev(tmp_path, name="solo")
+    cat = discover(tmp_path, None, _SETTINGS)
+    assert cat.valid == [] and "(limit 10)" in (cat.candidates[0].error or "")

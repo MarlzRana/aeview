@@ -308,7 +308,9 @@ def status_label(st: EntryStatus) -> StatusLabel:
     if st.local == "missing":
         return "missing"
     if st.local == "modified":
-        return "modified + update available" if st.upstream == "changed" else "modified"
+        if st.upstream == "changed":
+            return "modified + update available"
+        return "modified"
     if st.upstream == "changed":
         return "update available"
     return "up-to-date"

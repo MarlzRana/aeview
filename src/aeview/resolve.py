@@ -149,7 +149,7 @@ def parse_reviewer(path: Path) -> tuple[ReviewerFrontMatter, str]:
         raise ResolveError(f"{path} is missing or has malformed YAML frontmatter")
     try:
         meta = yaml.safe_load(front)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:  # RecursionError: absurdly deep nesting
         # Normalize to ResolveError so --reviewers all leniency catches it uniformly.
         raise ResolveError(f"{path} has invalid YAML frontmatter: {exc}") from exc
     if meta is None:

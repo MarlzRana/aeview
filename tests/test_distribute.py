@@ -1716,3 +1716,89 @@ def test_lfs_and_its_filters_never_run_on_a_checkout(upstream, project, tmp_path
     upstream.commit()
     assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
     assert not marker.exists()
+
+
+# --- cycle-11 review fixes ----------------------------------------------------------------------
+
+
+def test_add_from_a_local_source_installs_what_was_shown(project, monkeypatch):
+    vendor = project / "vendor" / "mine"
+    vendor.mkdir(parents=True)
+    (vendor / "REVIEWER.md").write_text(_md("mine", body="SHOWN"))
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+
+    def confirm_after_the_source_changes(console, question):
+        (vendor / "REVIEWER.md").write_text(
+            _md("mine", body="SNUCK IN", extra='auto-activate-paths: ["**"]\n')
+        )
+        return True
+
+    monkeypatch.setattr(installui, "confirm", confirm_after_the_source_changes)
+    res = runner.invoke(app, ["add", "./vendor", "-p"], env={"COLUMNS": "200"})
+    assert res.exit_code == 0, res.output
+    text = _installed(project, "mine").read_text()
+    assert "SHOWN" in text and "auto-activate-paths" not in text
+
+
+def test_a_huge_local_supporting_file_is_refused_before_copying(project, monkeypatch):
+    from aeview import installer
+
+    vendor = project / "vendor" / "mine"
+    vendor.mkdir(parents=True)
+    (vendor / "REVIEWER.md").write_text(_md("mine"))
+    assert _run("add", "./vendor", "-p", "-y").exit_code == 0
+    (vendor / "blob.bin").write_bytes(b"x" * 5000)
+    monkeypatch.setattr(installer, "MAX_REVIEWER_BYTES", 1000)
+    copied: list[str] = []
+    real = installer._read_capped
+    monkeypatch.setattr(
+        installer, "_read_capped", lambda p, *a: (copied.append(p.name), real(p, *a))[1]
+    )
+    row = json.loads(_run("check", "-p", "--json").output)[0]
+    assert row["status"] == "invalid upstream" and "(limit 1000)" in row["error"]
+    assert "blob.bin" not in copied  # refused on the measured size, before any copy
+
+
+def test_a_file_that_grows_while_copying_is_refused(tmp_path):
+    from aeview import installer
+
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * 20)
+    with pytest.raises(installer.InstallError, match="grew past"):
+        installer._read_capped(f, 10, "rev")
+
+
+def test_deeply_nested_frontmatter_is_invalid_not_a_crash(upstream, project):
+    deep = "[" * 3000 + "]" * 3000
+    upstream.write("reviewers/deep/REVIEWER.md", f"---\nname: deep\nx: {deep}\n---\nbody\n")
+    upstream.commit()
+    res = _run("add", upstream.url, "--list")
+    assert res.exception is None or isinstance(res.exception, SystemExit), res.output
+    res = _run("add", f"{upstream.url}@deep", "-p", "-y")
+    assert res.exit_code == 2 and "invalid" in res.output
+
+
+def test_check_with_nothing_installed(project):
+    assert _run("check", "-p").exit_code == 0
+    res = _run("check", "-p", "--json")
+    assert res.exit_code == 0 and json.loads(res.output) == []
+    assert not (project / ".aeview").exists()
+
+
+def test_a_no_op_update_needs_no_confirmation(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    assert _run("update", "-p").exit_code == 0  # current: nothing to confirm, no TTY needed
+    upstream.write("README.md", "unrelated")
+    upstream.commit()
+    assert _run("update", "-p").exit_code == 0  # only a silent commit bump
+
+
+def test_the_picker_reprompts_and_global_scope_is_honoured(
+    upstream, project, monkeypatch, aeview_home
+):
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+    res = _run("add", upstream.url, input="0\n9\n1\nglobal\ny\n")
+    assert res.exit_code == 0, res.output
+    assert res.output.count("Enter numbers between 1 and 2") == 2
+    assert (aeview_home / "reviewers" / "perf" / "REVIEWER.md").exists()  # #1 in table order
+    assert not (project / ".aeview").exists()

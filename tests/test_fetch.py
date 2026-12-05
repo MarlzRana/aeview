@@ -187,3 +187,38 @@ def test_undecodable_git_output_is_a_fetch_error(monkeypatch):
     monkeypatch.setattr(fetch, "run_sync", boom)
     with pytest.raises(FetchError, match="unreadable output"):
         resolve_remote("file:///x", None)
+
+
+@pytest.mark.parametrize(
+    "var",
+    [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_INDEX_FILE",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_COMMON_DIR",
+    ],
+)
+def test_repo_local_env_never_reaches_git(monkeypatch, var):
+    monkeypatch.setenv(var, "/victim")
+    seen: dict = {}
+
+    def fake_run_sync(args, cwd=None, timeout=None, env=None, **_):
+        seen["env"] = env
+        from aeview.process import ProcResult
+
+        return ProcResult(0, f"{_SHA}\tHEAD\n", "")
+
+    monkeypatch.setattr(fetch, "run_sync", fake_run_sync)
+    fetch._configured_ssh_command.cache_clear()
+    resolve_remote("file:///x", None)
+    assert var not in seen["env"] and seen["env"] is not None  # a replacement env, filtered
+    fetch._configured_ssh_command.cache_clear()
+
+
+def test_git_ssh_wins_over_carried_and_batch_ssh(monkeypatch):
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.setenv("GIT_SSH", "/usr/local/bin/my-ssh")
+    assert "GIT_SSH_COMMAND" not in fetch._git_env()

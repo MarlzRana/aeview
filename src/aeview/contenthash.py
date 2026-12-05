@@ -53,7 +53,7 @@ def _mapping_node(front: str) -> yaml.MappingNode | None:
     malformed frontmatter is parse_reviewer's error to report, not the hash's)."""
     try:
         node = yaml.compose(front, Loader=yaml.SafeLoader)
-    except yaml.YAMLError:
+    except yaml.YAMLError, RecursionError:
         return None
     return node if isinstance(node, yaml.MappingNode) else None
 
@@ -127,7 +127,7 @@ def _require_no_override(front: str) -> None:
     would let a publisher pre-set the installer's harnesses — so refuse that layout outright."""
     try:
         loaded = yaml.safe_load(front)
-    except yaml.YAMLError:
+    except yaml.YAMLError, RecursionError:
         return  # malformed frontmatter is parse_reviewer's error to report
     if isinstance(loaded, dict) and OVERRIDE_KEY in loaded:
         raise FrontmatterLayoutError(
@@ -159,7 +159,7 @@ def extract_override(text: str) -> str:
     try:
         yaml.safe_load(block)
         return block
-    except yaml.YAMLError:
+    except yaml.YAMLError, RecursionError:
         pass
     bounds = _front_bounds(text)
     assert bounds is not None  # a block was found, so there's frontmatter

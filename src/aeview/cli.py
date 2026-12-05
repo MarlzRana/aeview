@@ -1374,37 +1374,41 @@ def _warn_skipped_invalid(candidates: list[Candidate]) -> None:
             _warn(f"warning: skipping invalid reviewer '{c.name}': {c.error}")
 
 
+def _resolve_selectors(catalog: Catalog, selectors: list[str], display: str) -> list[Candidate]:
+    """`@name` / `-r <name|glob>` selectors -> the candidates they pick, in order, deduped."""
+    by_name = {c.name: c for c in catalog.candidates}
+    chosen: list[Candidate] = []
+    for sel in selectors:
+        if any(ch in sel for ch in "*?["):
+            matching = [c for c in catalog.candidates if fnmatch.fnmatchcase(c.name, sel)]
+            _warn_skipped_invalid(matching)
+            valid = [c for c in matching if c.reviewer is not None]
+            if not valid:
+                _warn(f"warning: '{sel}' matched no reviewers")
+            chosen += valid
+            continue
+        candidate = by_name.get(sel)
+        if candidate is None:
+            names = ", ".join(c.name for c in catalog.valid) or "none"
+            _fail(f"no reviewer named '{sel}' in {display} (available: {names})")
+        if candidate.reviewer is None:
+            _fail(f"reviewer '{sel}' is invalid: {candidate.error}")
+        chosen.append(candidate)
+    chosen = list({c.name: c for c in chosen}.values())
+    if not chosen:
+        _fail("nothing selected")
+    return chosen
+
+
 def _select_candidates(
     catalog: Catalog, parsed: ParsedSource, tree: SourceTree, reviewer: list[str], all_: bool
 ) -> list[Candidate]:
     selectors = [s for s in (parsed.selector, *reviewer) if s]
-    valid = catalog.valid
     if all_ and selectors:
         _fail("--all can't be combined with @name or --reviewer")
     if selectors:
-        by_name = {c.name: c for c in catalog.candidates}
-        chosen: list[Candidate] = []
-        for sel in selectors:
-            if any(ch in sel for ch in "*?["):
-                _warn_skipped_invalid(
-                    [c for c in catalog.candidates if fnmatch.fnmatchcase(c.name, sel)]
-                )
-                matches = [c for c in valid if fnmatch.fnmatchcase(c.name, sel)]
-                if not matches:
-                    _warn(f"warning: '{sel}' matched no reviewers")
-                chosen += matches
-                continue
-            candidate = by_name.get(sel)
-            if candidate is None:
-                names = ", ".join(c.name for c in valid) or "none"
-                _fail(f"no reviewer named '{sel}' in {parsed.display} (available: {names})")
-            if candidate.reviewer is None:
-                _fail(f"reviewer '{sel}' is invalid: {candidate.error}")
-            chosen.append(candidate)
-        chosen = list({c.name: c for c in chosen}.values())
-        if not chosen:
-            _fail("nothing selected")
-        return chosen
+        return _resolve_selectors(catalog, selectors, parsed.display)
+    valid = catalog.valid
     if not valid:
         _fail(f"no valid reviewers in {parsed.display}")
     if all_:
@@ -1469,8 +1473,9 @@ def add(
             if rename is not None and len(selected) != 1:
                 _fail("--rename needs exactly one selected reviewer")
             scope = _mutation_scope(project, global_, cwd, "install")
-            _add_into(scope, tree, selected, rename, force, yes, settings)
-    except (SourceError, FetchError, CatalogError, InstallError) as exc:
+            with installer.snapshot_local(tree, selected) as (frozen_tree, frozen):
+                _add_into(scope, frozen_tree, frozen, rename, force, yes, settings)
+    except (SourceError, FetchError, CatalogError, *installer.INSTALL_ERRORS) as exc:
         _fail(str(exc))
 
 

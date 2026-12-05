@@ -90,8 +90,8 @@ class _Txn:
     name: str
     id: str
 
-    def _path(self, kind: str, suffix: str = "") -> Path:
-        return self.scope.reviewers_dir / f".{self.name}.{kind}-{self.id}{suffix}"
+    def _path(self, kind: str) -> Path:
+        return self.scope.reviewers_dir / f".{self.name}.{kind}-{self.id}"
 
     @property
     def target(self) -> Path:
@@ -157,25 +157,45 @@ def open_source(parsed: ParsedSource) -> Iterator[SourceTree]:
 # --- materialize + swap ----------------------------------------------------------------------
 
 
-def _materialize(
-    src: Path, root: Path, dest: Path, name: str, source_name: str, override: str
-) -> None:
-    """Write the installed form of reviewer `src` (contained in `root`) into the new dir `dest`."""
+def _bounded_files(src: Path, root: Path, label: str) -> list[tuple[str, Path]]:
     files = reviewer_files(src, root, max_files=MAX_REVIEWER_FILES)
     total = sum(path.stat().st_size for _, path in files)
     if total > MAX_REVIEWER_BYTES:
-        raise InstallError(f"{source_name} is {total} bytes (limit {MAX_REVIEWER_BYTES})")
+        raise InstallError(f"{label} is {total} bytes (limit {MAX_REVIEWER_BYTES})")
+    return files
+
+
+def _read_capped(path: Path, budget: int, label: str) -> bytes:
+    """`path`'s bytes, refusing more than `budget` — a file can grow after it was measured, and
+    the size limit has to bound what's actually copied, not just what was stat'ed."""
+    with path.open("rb") as f:
+        data = f.read(budget + 1)
+    if len(data) > budget:
+        raise InstallError(f"{label} grew past {MAX_REVIEWER_BYTES} bytes while being copied")
+    return data
+
+
+def _materialize(
+    src: Path, root: Path, dest: Path, name: str, source_name: str, override: str | None
+) -> None:
+    """Write reviewer `src` (contained in `root`) into the new dir `dest`, within the file/byte
+    limits. With `override` set (an install), REVIEWER.md gets its installed form — upstream's
+    override dropped, ours carried, `--rename` applied; with None, files are copied verbatim (a
+    snapshot)."""
+    budget = MAX_REVIEWER_BYTES
+    files = _bounded_files(src, root, source_name)
     dest.mkdir(parents=True)
     for rel, path in files:
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        if rel == REVIEWER_FILE:
-            text = splice_override(path.read_text(encoding="utf-8"), override)
+        data = _read_capped(path, budget, source_name)
+        budget -= len(data)
+        if rel == REVIEWER_FILE and override is not None:
+            text = splice_override(data.decode("utf-8"), override)
             if name != source_name:
                 text = set_name(text, name)
-            target.write_text(text, encoding="utf-8")
-            continue
-        shutil.copyfile(path, target)
+            data = text.encode("utf-8")
+        target.write_bytes(data)
         shutil.copymode(path, target)
 
 
@@ -368,6 +388,25 @@ def install_info(reviewer_dir: Path) -> InstallInfo | None:
     return (
         None if entry is None else InstallInfo(entry, local_state(scope, reviewer_dir.name, entry))
     )
+
+
+@contextmanager
+def snapshot_local(
+    tree: SourceTree, selected: list[Candidate]
+) -> Iterator[tuple[SourceTree, list[Candidate]]]:
+    """For a local source, the selected reviewers copied (within the limits) into a private
+    snapshot, so the add confirm screen and the install see the same bytes even if the live dir
+    changes while the prompt is open. A git checkout is already private, so it passes through."""
+    if tree.parsed.type != "local":
+        yield tree, selected
+        return
+    with tempfile.TemporaryDirectory(prefix="aeview-local-") as tmp:
+        root = Path(tmp)
+        frozen: list[Candidate] = []
+        for c in selected:
+            _materialize(c.path, tree.root, root / c.relpath, c.name, c.name, None)
+            frozen.append(Candidate(c.name, root / c.relpath, c.relpath, c.reviewer, c.error))
+        yield SourceTree(root, tree.parsed, None), frozen
 
 
 # --- add -------------------------------------------------------------------------------------
@@ -581,11 +620,7 @@ def _assess_local(group: list[EntryStatus], root: Path, stack: ExitStack) -> Non
         if src is None:
             continue  # _assess reports it gone
         try:
-            for rel, path in reviewer_files(src, root, max_files=MAX_REVIEWER_FILES):
-                dest = snapshot / st.entry.path / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, dest)
-                shutil.copymode(path, dest)
+            _materialize(src, root, snapshot / st.entry.path, st.name, st.name, None)
         except INSTALL_ERRORS as exc:
             st.upstream, st.upstream_error = "invalid", str(exc)
     _assess([st for st in group if st.upstream != "invalid"], snapshot, None)
