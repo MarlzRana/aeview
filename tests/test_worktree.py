@@ -77,6 +77,7 @@ def test_a_bare_clone_names_the_worktree_without_its_git_suffix(aeview_home, pr_
 def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
     wt, first = prepare_pr_worktree(pr_repo, "7")
     (wt / "pr_file.py").write_text("stray edit\n")
+    (wt / ".aeviewignore").write_text("*\n")  # untracked: would silently ignore the whole PR
     git(pr_repo, "checkout", "-q", "pr")
     second = commit(pr_repo, "pr_file.py", "x = 2\n", "pr push")
     push_pr_head(pr_repo)
@@ -86,6 +87,7 @@ def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
     assert again == wt and sha == second != first
     assert wt_head(wt) == second
     assert (wt / "pr_file.py").read_text() == "x = 2\n"  # the stray edit didn't block the refresh
+    assert not (wt / ".aeviewignore").exists()
 
 
 def test_rerun_follows_a_force_pushed_pr_head(aeview_home, pr_repo):
@@ -118,6 +120,24 @@ def test_checkout_never_runs_hooks_from_the_pr(aeview_home, pr_repo, tmp_path):
     prepare_pr_worktree(pr_repo, "7")  # the refresh path checks out too
     assert (wt / ".githooks" / "post-checkout").exists()
     assert not marker.exists()
+
+
+def test_refresh_never_recurses_into_the_prs_submodules(aeview_home, pr_repo, tmp_path):
+    # With submodule.recurse on, refreshing onto the PR would clone whatever its .gitmodules names.
+    sub = tmp_path / "sub-remote"
+    git(tmp_path, "init", "-q", "-b", "main", str(sub))
+    commit(sub, "planted.txt", "x\n", "init")
+    git(pr_repo, "config", "submodule.recurse", "true")
+    git(pr_repo, "config", "protocol.file.allow", "always")
+    prepare_pr_worktree(pr_repo, "7")
+    git(pr_repo, "checkout", "-q", "pr")
+    git(pr_repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "vendor")
+    git(pr_repo, "commit", "-q", "-m", "add submodule")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+
+    wt, _ = prepare_pr_worktree(pr_repo, "7")
+    assert not (wt / "vendor" / "planted.txt").exists()
 
 
 def test_recreates_a_worktree_deleted_out_from_under_git(aeview_home, pr_repo):

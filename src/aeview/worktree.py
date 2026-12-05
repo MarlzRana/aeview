@@ -52,9 +52,11 @@ def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
     wt = worktrees_dir() / f"{_repo_name(common)}-pr-{number}"
     if wt.exists():
         _require_own_worktree(wt, root, common)
-        # --force: the worktree is aeview-owned and reviewers are read-only, so any local edit in it
-        # is stray and must not block moving it to the new head.
+        # The worktree is aeview-owned and reviewers are read-only, so anything local in it is
+        # stray: --force so edits can't block the move, and clean so a leftover untracked
+        # .aeviewignore or reviewer can't change the next run's config.
         _git(["checkout", "--quiet", "--force", "--detach", sha], wt)
+        _git(["clean", "--quiet", "-ffdx"], wt)
     else:
         wt.parent.mkdir(parents=True, exist_ok=True)
         # --force replaces a registered-but-deleted copy of this path (and only it; `worktree prune`
@@ -73,19 +75,17 @@ def _require_own_worktree(wt: Path, root: Path, common: Path) -> None:
     # About to `checkout --force` here, so wt must be a linked worktree of this repo rooted exactly
     # at wt: not a same-named clone of another repo (the path is keyed on the repo's name), not a
     # symlink to or folder inside the user's checkout, whose edits the checkout would discard.
+    error = ScopeError(
+        f"{wt} exists but isn't a worktree of {root}; remove it and re-run with --worktree"
+    )
     res = run_sync(["git", *_COMMON_DIR, "--git-dir", "--show-toplevel"], cwd=wt)
     paths = [Path(line).resolve() for line in res.stdout.splitlines()]
-    if (
-        wt.is_symlink()
-        or res.returncode != 0
-        or len(paths) != 3
-        or paths[0] != common
-        or paths[1] == common  # the repo's main checkout, not a linked worktree
-        or paths[2] != wt.resolve()
-    ):
-        raise ScopeError(
-            f"{wt} exists but isn't a worktree of {root}; remove it and re-run with --worktree"
-        )
+    if wt.is_symlink() or res.returncode != 0 or len(paths) != 3:
+        raise error
+    wt_common, git_dir, toplevel = paths
+    # git_dir == common means the repo's main checkout, not a linked worktree.
+    if wt_common != common or git_dir == common or toplevel != wt.resolve():
+        raise error
 
 
 def _git(args: Sequence[str], cwd: Path) -> str:
