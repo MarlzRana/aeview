@@ -56,6 +56,7 @@ _SAFE_GIT = (
     "core.sparseCheckoutCone=false",
 )
 LEASE_TTL_SECONDS = 60.0
+_ACQUIRE_TRIES = 4  # x 50 ms: rides out a renewal, not a checkout
 
 
 def worktrees_dir() -> Path:
@@ -64,13 +65,14 @@ def worktrees_dir() -> Path:
 
 def pr_worktree_path(cwd: Path, number: str) -> Path:
     """Where PR #n's worktree lives for the repo containing `cwd` (it may not exist yet)."""
-    return _locate(cwd, number)[2]
+    return _locate(cwd, number).wt
 
 
 def prepare_pr_worktree(cwd: Path, number: str, lease: WorktreeLease) -> tuple[Path, str]:
     """Create or refresh `~/.aeview/worktrees/<repo>-pr-<n>` on PR #n's head under `lease` (this
     worktree's); return its path and the checked-out commit."""
-    root, common, wt = _locate(cwd, number)
+    loc = _locate(cwd, number)
+    root, wt = loc.root, loc.wt
     # A PR-private ref, not FETCH_HEAD: a concurrent fetch from this checkout (another PR's run)
     # would overwrite FETCH_HEAD between our fetch and the read of it.
     ref = f"refs/aeview/pr/{number}"
@@ -96,7 +98,7 @@ def prepare_pr_worktree(cwd: Path, number: str, lease: WorktreeLease) -> tuple[P
     sha = _git(["rev-parse", f"{ref}^{{commit}}"], root).strip()
     with lease.fenced(sha):
         if wt.exists():
-            _move_to(wt, sha, root, common)
+            _move_to(wt, sha, root=root, common=loc.common)
         else:
             wt.parent.mkdir(parents=True, exist_ok=True)
             # --force replaces a registered-but-deleted copy of this path (and only it; `worktree
@@ -117,7 +119,7 @@ def repin_worktree(wt: Path, number: str, sha: str, lease: WorktreeLease) -> Non
     if res.returncode != 0:
         raise ScopeError(f"{wt} isn't a git worktree any more; re-run the review instead")
     with lease.fenced(sha):
-        _move_to(wt, sha, wt, Path(res.stdout.strip()).resolve())
+        _move_to(wt, sha, root=wt, common=Path(res.stdout.strip()).resolve())
 
 
 # --- the lease ---------------------------------------------------------------------------
@@ -129,14 +131,27 @@ class WorktreeBusyError(ScopeError):
 
 @dataclass(slots=True)
 class WorktreeLease:
-    """A held lease on one review worktree, renewed by a daemon thread until `release()`. `lost`
-    means it lapsed mid-run (a stalled heartbeat, so another run may have taken the tree over)."""
+    """A held lease on one review worktree (from `acquire_lease`), renewed by a daemon thread until
+    `release()` or the end of a `with` block. `lost` means it lapsed mid-run (a stalled heartbeat,
+    so another run may have taken the tree over)."""
 
     path: Path
     holder: WorktreeLeaseHolder
     lost: bool = False
     _stop: threading.Event = field(default_factory=threading.Event)
     _thread: threading.Thread | None = None
+
+    def __post_init__(self) -> None:
+        self._thread = threading.Thread(
+            target=self._heartbeat, name=f"aeview-lease-{self.path.stem}", daemon=True
+        )
+        self._thread.start()
+
+    def __enter__(self) -> WorktreeLease:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
 
     @contextlib.contextmanager
     def fenced(self, head_sha: str) -> Iterator[None]:
@@ -160,12 +175,6 @@ class WorktreeLease:
         with _locked(self.path) as fh:
             if self._is_ours(_read(fh)):
                 _write(fh, None)
-
-    def _start_heartbeat(self) -> None:
-        self._thread = threading.Thread(
-            target=self._heartbeat, name=f"aeview-lease-{self.path.stem}", daemon=True
-        )
-        self._thread.start()
 
     def _heartbeat(self) -> None:
         while not self._stop.wait(LEASE_TTL_SECONDS / 3):
@@ -204,22 +213,31 @@ def acquire_lease(wt: Path, number: str, run_id: str | None) -> WorktreeLease:
         expires_at=time.time() + LEASE_TTL_SECONDS,
         token=secrets.token_hex(8),
     )
+    # Non-blocking, so a second run says the tree is busy rather than hang through the holder's
+    # whole (possibly long) checkout; retried briefly so the holder's momentary renewal lock
+    # doesn't read as a checkout.
+    for _ in range(_ACQUIRE_TRIES):
+        if _claim(path, number, holder):
+            return WorktreeLease(path, holder)
+        time.sleep(0.05)
+    raise WorktreeBusyError(
+        f"PR #{number}'s worktree is being checked out by another aeview right now; "
+        "wait for it to finish, then re-run"
+    )
+
+
+def _claim(path: Path, number: str, holder: WorktreeLeaseHolder) -> bool:
+    """Write `holder` as the lease's holder unless a live one has it (WorktreeBusyError); False if
+    the lease file's flock is held right now."""
     try:
-        # Non-blocking: the holder keeps this flock for a whole (possibly long) checkout, and a
-        # second run should say the tree is busy rather than hang until it finishes.
         with _locked(path, block=False) as fh:
             current = _read(fh)
             if current is not None and current.expires_at > time.time() and pid_alive(current.pid):
                 raise WorktreeBusyError(_busy_message(number, current))
             _write(fh, holder)
-    except BlockingIOError as exc:
-        raise WorktreeBusyError(
-            f"PR #{number}'s worktree is being checked out by another aeview right now; "
-            "wait for it to finish, then re-run"
-        ) from exc
-    lease = WorktreeLease(path, holder)
-    lease._start_heartbeat()
-    return lease
+    except BlockingIOError:
+        return False
+    return True
 
 
 def _busy_message(number: str, holder: WorktreeLeaseHolder) -> str:
@@ -267,15 +285,22 @@ def _write(fh: IO[str], holder: WorktreeLeaseHolder | None) -> None:
 # --- git ---------------------------------------------------------------------------------
 
 
-def _locate(cwd: Path, number: str) -> tuple[Path, Path, Path]:
+@dataclass(slots=True, frozen=True)
+class _Located:
+    root: Path  # the toplevel of the checkout aeview was run from
+    common: Path  # the repo's shared git dir
+    wt: Path  # PR #n's review worktree
+
+
+def _locate(cwd: Path, number: str) -> _Located:
     root = repo_root(cwd)
     if root is None:
         raise ScopeError("--worktree needs to run inside a git repository")
     common = Path(_git(_COMMON_DIR, root).strip()).resolve()
-    return root, common, worktrees_dir() / f"{_repo_name(common)}-pr-{number}"
+    return _Located(root, common, worktrees_dir() / f"{_repo_name(common)}-pr-{number}")
 
 
-def _move_to(wt: Path, sha: str, root: Path, common: Path) -> None:
+def _move_to(wt: Path, sha: str, *, root: Path, common: Path) -> None:
     _require_own_worktree(wt, root, common)
     # The worktree is aeview-owned and reviewers are read-only, so anything local in it is stray:
     # --force so edits can't block the move, and clean so a leftover untracked .aeviewignore or

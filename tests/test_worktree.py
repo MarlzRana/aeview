@@ -48,11 +48,8 @@ def push_pr_head(repo: Path) -> str:
 
 
 def prepare(cwd: Path, number: str) -> tuple[Path, str]:
-    lease = acquire_lease(pr_worktree_path(cwd, number), number, None)
-    try:
+    with acquire_lease(pr_worktree_path(cwd, number), number, None) as lease:
         return prepare_pr_worktree(cwd, number, lease)
-    finally:
-        lease.release()
 
 
 def wt_head(wt: Path) -> str:
@@ -150,6 +147,23 @@ def test_checkout_runs_no_lfs_filter(aeview_home, pr_repo, tmp_path):
     push_pr_head(pr_repo)
     git(pr_repo, "checkout", "-q", "main")
     marker.unlink(missing_ok=True)  # the checkout back to main may have smudged too
+
+    wt, _ = prepare(pr_repo, "7")
+    assert (wt / "asset.bin").read_text() == "pointer\n"
+    assert not marker.exists()
+
+
+def test_checkout_runs_no_lfs_process_filter(aeview_home, pr_repo, tmp_path):
+    # git-lfs converts through its long-running process filter, not smudge: that must stay off too.
+    marker = tmp_path / "processed"
+    git(pr_repo, "checkout", "-q", "pr")
+    (pr_repo / ".gitattributes").write_text("*.bin filter=lfs\n")
+    (pr_repo / "asset.bin").write_text("pointer\n")
+    git(pr_repo, "add", ".gitattributes", "asset.bin")
+    git(pr_repo, "commit", "-q", "-m", "lfs asset")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+    git(pr_repo, "config", "filter.lfs.process", f"sh -c 'touch {marker}; exit 1'")
 
     wt, _ = prepare(pr_repo, "7")
     assert (wt / "asset.bin").read_text() == "pointer\n"
@@ -527,6 +541,21 @@ def test_a_tree_mid_checkout_reads_busy_without_waiting(aeview_home, pr_repo):
     lease.release()
 
 
+def test_a_momentary_renewal_lock_isnt_read_as_busy(aeview_home):
+    # The holder's heartbeat takes the lease file's flock for a moment every renewal.
+    import fcntl
+    import threading
+
+    lock_path().parent.mkdir(parents=True)
+    fh = lock_path().open("a+")
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    threading.Timer(0.06, lambda: fcntl.flock(fh.fileno(), fcntl.LOCK_UN)).start()
+    try:
+        acquire_lease(worktrees_dir() / "repo-pr-7", "7", None).release()
+    finally:
+        fh.close()
+
+
 def test_a_torn_lease_file_is_taken_over(aeview_home):
     lock_path().parent.mkdir(parents=True)
     lock_path().write_text('{"run_id": "a')  # a write cut short by SIGKILL
@@ -701,6 +730,29 @@ def test_resume_never_resets_a_tree_a_plain_run_started_in(
     resumed = CliRunner().invoke(app, ["resume", store.run_id])
     assert resumed.exit_code == 1, resumed.output
     assert (wt / "notes.txt").read_text() == "the agent's work\n"
+
+
+@pytest.mark.parametrize("drop", ["head_sha", "pr"])
+def test_resume_refuses_without_a_recorded_reviewed_commit(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, drop
+):
+    store = _worktree_run_with_a_failed_review(pr_repo, monkeypatch)
+    manifest = store.read_manifest()
+    before = manifest.overall
+    assert manifest.pr is not None
+    if drop == "pr":
+        manifest.pr = None
+    else:
+        manifest.pr.head_sha = None
+    store.write_manifest(manifest)
+    wt = worktrees_dir() / "repo-pr-7"
+    (wt / "stray.txt").write_text("x\n")
+
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 2
+    assert "its PR worktree or reviewed commit is gone" in resumed.stderr
+    assert store.read_manifest().overall == before
+    assert (wt / "stray.txt").exists()  # nothing was checked out or cleaned
 
 
 def test_resume_refuses_when_the_worktree_is_gone(

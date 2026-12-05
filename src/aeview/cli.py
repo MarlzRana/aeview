@@ -238,9 +238,10 @@ def run(
             # The wait for a just-pushed head needs the user's branch; the worktree is detached, so
             # it's a no-op there. Run it here, before the fetch, so the fetch sees the pushed head.
             push_notice = None if dry_run else await_push_and_notice(cwd, value)
-            # Held from before the refresh until exit, so another run can't move the tree under us.
+            # Held from before the refresh until exit, so another run can't move the tree under us;
+            # the context's teardown runs on every exit path, typer.Exit and errors included.
             lease = acquire_lease(pr_worktree_path(cwd, value), value, None if dry_run else run_id)
-            _release_on_exit(ctx, lease)
+            ctx.call_on_close(lambda: _release_lease(lease))
             cwd, sha = prepare_pr_worktree(cwd, value, lease)
             pr_worktree = _PrWorktree(number=value, sha=sha)
             typer.echo(f"aeview: reviewing PR #{value} from worktree {cwd}", err=True)
@@ -378,12 +379,6 @@ class _PrWorktree:
 
     number: str
     sha: str
-
-
-def _release_on_exit(ctx: typer.Context, lease: WorktreeLease) -> None:
-    """Release a worktree lease when the command finishes, on every exit path (the context's
-    teardown also runs on typer.Exit and errors)."""
-    ctx.call_on_close(lambda: _release_lease(lease))
 
 
 def _release_lease(lease: WorktreeLease) -> None:
