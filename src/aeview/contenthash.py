@@ -28,6 +28,12 @@ class ReviewerFilesError(Exception):
     """A reviewer directory can't be collected (a file vanished or is unreadable)."""
 
 
+class FrontmatterLayoutError(ValueError):
+    """The frontmatter is a flow mapping (`{name: x, ...}`), whose entries share a line, so a
+    line-based strip/rename would take unrelated keys with it. Installable reviewers use block
+    style."""
+
+
 def _front_bounds(text: str) -> tuple[int, int] | None:
     """Char offsets [start, end) of the frontmatter body, mirroring `config.split_frontmatter`."""
     if not text.startswith(_FENCE_OPEN):
@@ -48,6 +54,10 @@ def _key_spans(front: str, key_name: str) -> list[tuple[int, int]]:
         return []  # malformed frontmatter is parse_reviewer's error to report, not the hash's
     if not isinstance(node, yaml.MappingNode):
         return []
+    if node.flow_style:
+        raise FrontmatterLayoutError(
+            "REVIEWER.md frontmatter must be a block mapping (one key per line), not {...}"
+        )
     lines = front.split("\n")
     spans: list[tuple[int, int]] = []
     for key, value in node.value:
@@ -127,16 +137,17 @@ def reviewer_files(reviewer_dir: Path, root: Path) -> list[tuple[str, Path]]:
     """Every file an install copies (and the hash covers): `(posix relpath, real path)`, sorted by
     UTF-8 path bytes. Symlinks are followed only when they resolve inside `root` (the checkout, or
     the reviewer dir itself once installed) — anything else is skipped so a hostile source can't
-    pull `~/.ssh/...` into the copy. Loops are broken by tracking visited real directories."""
+    pull `~/.ssh/...` into the copy."""
     real_root = root.resolve()
     out: list[tuple[str, Path]] = []
-    seen_dirs: set[Path] = set()
 
-    def walk(directory: Path, rel: str) -> None:
+    def walk(directory: Path, rel: str, ancestors: frozenset[Path]) -> None:
+        # Only a directory already on the current path is a loop; a second, distinct path to the
+        # same directory (`docs -> refs`) is an alias the reviewer may reference, so it's copied.
         real_dir = directory.resolve()
-        if real_dir in seen_dirs or not real_dir.is_relative_to(real_root):
+        if real_dir in ancestors or not real_dir.is_relative_to(real_root):
             return
-        seen_dirs.add(real_dir)
+        ancestors = ancestors | {real_dir}
         try:
             entries = sorted(os.scandir(directory), key=lambda e: e.name)
         except OSError as exc:
@@ -148,11 +159,11 @@ def reviewer_files(reviewer_dir: Path, root: Path) -> list[tuple[str, Path]]:
                 continue
             if real.is_dir():
                 if entry.name not in EXCLUDED_DIRS:
-                    walk(Path(entry.path), f"{child_rel}/")
+                    walk(Path(entry.path), f"{child_rel}/", ancestors)
             elif real.is_file() and entry.name not in EXCLUDED_FILES:
                 out.append((child_rel, real))
 
-    walk(reviewer_dir, "")
+    walk(reviewer_dir, "", frozenset())
     out.sort(key=lambda item: item[0].encode("utf-8"))
     return out
 

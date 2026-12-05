@@ -162,3 +162,10 @@ def test_set_name_replaces_only_the_top_level_name():
     )
     with pytest.raises(ValueError):
         set_name(_md("description: d"), "x")
+
+
+def test_flow_style_frontmatter_is_refused():
+    from aeview.contenthash import FrontmatterLayoutError
+
+    with pytest.raises(FrontmatterLayoutError):
+        strip_override("---\n{name: x, override-harnesses: [1]}\n---\nb\n")

@@ -26,7 +26,6 @@ from .activate import select_auto_reviewers
 from .bundle import Bundle, build_bundle
 from .catalog import Candidate, Catalog, CatalogError, discover
 from .config import HarnessInstance, Settings, ensure_seeded, load_settings
-from .contenthash import ReviewerFilesError
 from .doctor import run_doctor
 from .fanout import fan_out
 from .fetch import FetchError
@@ -1122,14 +1121,14 @@ def _display_path(path: Path) -> str:
 
 
 def _reviewer_row(discovered: DiscoveredReviewer, cwd: Path, settings: Settings) -> dict:
-    info = installer.install_info(discovered.source)
+    installed = None
+    if (info := installer.install_info(discovered.source)) is not None:
+        installed = {"from": info.entry.source, "commit": info.entry.commit, "status": info.state}
     row: dict = {
         "name": discovered.name,
         "source": _display_path(discovered.source),
         "shadows": [_display_path(p) for p in discovered.shadowed],
-        "installed": None
-        if info is None
-        else {"from": info[0].source, "commit": info[0].commit, "status": info[1]},
+        "installed": installed,
     }
     try:
         reviewer = resolve_reviewer(discovered.name, cwd, settings)
@@ -1296,7 +1295,6 @@ _YesOpt = Annotated[
 _ForceOpt = Annotated[
     bool, typer.Option("--force", help="Overwrite local edits / reviewers aeview doesn't manage.")
 ]
-_INSTALL_ERRORS = (InstallError, ReviewerFilesError, OSError, ValueError)
 
 
 def _fail(message: str) -> NoReturn:
@@ -1323,8 +1321,8 @@ def _query_scopes(project: bool, global_: bool, cwd: Path) -> list[Scope]:
         _fail("pass only one of -p/--project and -g/--global")
     if project or global_:
         return [scope_for("global" if global_ else "project", cwd)]
-    scopes = [scope_for("project", cwd), scope_for("global", cwd)]
-    return [s for i, s in enumerate(scopes) if s not in scopes[:i]]
+    project_scope, global_scope = scope_for("project", cwd), scope_for("global", cwd)
+    return [global_scope] if project_scope == global_scope else [project_scope, global_scope]
 
 
 def _read_lock(scope: Scope) -> ReviewerLock:
@@ -1427,7 +1425,7 @@ def add(
             if rename is not None and len(selected) != 1:
                 _fail("--rename needs exactly one selected reviewer")
             scope = _mutation_scope(project, global_, cwd, "install")
-            _add_into(scope, tree, selected, rename, force, yes)
+            _add_into(scope, tree, selected, rename, force, yes, settings)
     except (SourceError, FetchError, CatalogError, InstallError) as exc:
         _fail(str(exc))
 
@@ -1439,6 +1437,7 @@ def _add_into(
     rename: str | None,
     force: bool,
     yes: bool,
+    settings: Settings,
 ) -> None:
     with locked(scope):
         installer.sweep(scope)
@@ -1460,8 +1459,8 @@ def _add_into(
         failed = False
         for item in items:
             try:
-                installer.add_one(scope, lock, tree, item)
-            except _INSTALL_ERRORS as exc:
+                installer.add_one(scope, lock, tree, item, settings)
+            except installer.INSTALL_ERRORS as exc:
                 failed = True
                 typer.echo(f"aeview: {item.name}: {exc}", err=True)
                 continue
@@ -1481,7 +1480,7 @@ def _status_dict(scope: Scope, st: installer.EntryStatus) -> dict:
         "local": st.local,
         "upstream": st.upstream,
         "new_commit": st.new_commit,
-        "error": st.error,
+        "error": st.apply_error or st.upstream_error,
     }
 
 
@@ -1527,6 +1526,7 @@ def update(
 ) -> None:
     """Update installed reviewers to their source's latest commit (a pinned SHA never moves)."""
     scope = _mutation_scope(project, global_, Path.cwd(), "update")
+    settings = load_settings()
     with locked(scope):
         installer.sweep(scope)
         lock = _read_lock(scope)
@@ -1548,10 +1548,10 @@ def update(
                     typer.echo("nothing updated", err=True)
                     return
             for st in statuses:
-                installer.apply_update(scope, lock, st, force=force)
+                installer.apply_update(scope, lock, st, settings, force=force)
             write_lock(scope, lock)
     installui.render_statuses(installui.out(), [(scope, st) for st in statuses])
-    if any(st.error for st in statuses):
+    if any(st.apply_error or st.upstream == "unreachable" for st in statuses):
         raise typer.Exit(EXIT_ERROR)
 
 
@@ -1569,7 +1569,7 @@ def install(
         if not lock.reviewers:
             typer.echo(f"no reviewers in {_display_path(scope.lock_path)}")
             return
-        results = installer.restore(scope, lock, force=force)
+        results = installer.restore(scope, lock, load_settings(), force=force)
     for result in results:
         if result.error:
             typer.echo(f"aeview: {result.name}: {result.error}", err=True)

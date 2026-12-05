@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import ValidationError
 
+from .resolve import RESERVED_REVIEWER_NAMES, SAFE_REVIEWER_NAME
 from .runstore import atomic_write_text
 from .schema import ReviewerLock
 
@@ -61,9 +62,19 @@ def read_lock(scope: Scope) -> ReviewerLock:
     except OSError as exc:
         raise LockError(f"cannot read {scope.lock_path}: {exc}") from exc
     try:
-        return ReviewerLock.model_validate_json(text)
+        lock = ReviewerLock.model_validate_json(text)
     except ValidationError as exc:
         raise LockError(f"{scope.lock_path} is not a valid reviewer lock: {exc}") from exc
+    # A lock is often committed, so it's untrusted input: every name becomes a path under the
+    # reviewers dir (and a rename target), so reject anything that isn't a plain reviewer name
+    # before `../../.git/hooks` or an absolute key can steer a restore outside it.
+    for name, entry in lock.reviewers.items():
+        for value in (name, entry.source_name):
+            if value is not None and (
+                not SAFE_REVIEWER_NAME.fullmatch(value) or value in RESERVED_REVIEWER_NAMES
+            ):
+                raise LockError(f"{scope.lock_path} has an invalid reviewer name {value!r}")
+    return lock
 
 
 def write_lock(scope: Scope, lock: ReviewerLock) -> None:

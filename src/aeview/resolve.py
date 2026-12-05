@@ -288,21 +288,19 @@ def load_reviewer(reviewer_dir: Path, dir_name: str, settings: Settings) -> Revi
         raise ResolveError(
             f"'{front.name}' is a reserved reviewer name (it's a --reviewers keyword)"
         )
-    harness_source: HarnessSource = (
-        "override-harnesses"
-        if front.override_harnesses
-        else "harnesses"
-        if front.harnesses
-        else "fallback"
-    )
+    harness_source: HarnessSource
+    if front.override_harnesses:
+        harness_source, chosen = "override-harnesses", front.override_harnesses
+    elif front.harnesses:
+        harness_source, chosen = "harnesses", front.harnesses
+    else:
+        harness_source, chosen = "fallback", None
     return Reviewer(
         name=front.name,
         description=front.description,
         body=body,
         source=reviewer_dir,
-        harnesses=_resolve_harnesses(
-            front.override_harnesses or front.harnesses, reviewer_dir, settings
-        ),
+        harnesses=_resolve_harnesses(chosen, reviewer_dir, settings),
         harness_source=harness_source,
         custom_schemas=_resolve_custom_schemas(front.custom_schemas, reviewer_dir),
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -395,3 +396,151 @@ def test_doctor_reports_lock_state(upstream, project):
     (project / ".aeview" / "reviewers-lock.json").write_text("[]")
     checks = {c.name: c for c in run_doctor(project, Settings()).checks}
     assert checks["lock:project"].status == "fail"
+
+
+# --- cycle-1 review fixes -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", ["../../escape", "/abs/path", "a/b", "all"])
+def test_lock_with_unsafe_names_is_rejected(upstream, project, key):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    data = json.loads(lock_path.read_text())
+    data["reviewers"][key] = data["reviewers"].pop("perf")
+    lock_path.write_text(json.dumps(data))
+    res = _run("install")
+    assert res.exit_code == 2 and "invalid reviewer name" in res.output
+    assert not (project / "escape").exists()
+
+
+def test_unsafe_source_name_in_lock_is_rejected(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    data = json.loads(lock_path.read_text())
+    data["reviewers"]["perf"]["source_name"] = "../x"
+    lock_path.write_text(json.dumps(data))
+    assert "invalid reviewer name" in _run("check", "-p").output
+
+
+def test_install_refuses_content_that_does_not_match_the_lock_hash(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    data = json.loads(lock_path.read_text())
+    data["reviewers"]["perf"]["hash"] = "sha256:" + "0" * 64
+    lock_path.write_text(json.dumps(data))
+    _installed(project, "perf").unlink()
+    res = _run("install")
+    assert res.exit_code == 2 and "doesn't match the lock hash" in res.output
+    assert not _installed(project, "perf").exists()
+
+
+def test_supporting_files_aliases_and_modes_are_installed(upstream, project):
+    upstream.reviewer("rich", extra='custom-schemas: {body: "./refs/schema.json"}\n')
+    upstream.write("reviewers/rich/refs/schema.json", '{"type": "string"}')
+    upstream.write("reviewers/rich/refs/deep/notes.md", "notes")
+    upstream.write("reviewers/rich/run.sh", "#!/bin/sh\n")
+    (upstream.path / "reviewers/rich/run.sh").chmod(0o755)
+    (upstream.path / "reviewers/rich/docs").symlink_to("refs", target_is_directory=True)
+    upstream.commit()
+    res = _run("add", f"{upstream.url}@rich", "-p", "-y")
+    assert res.exit_code == 0, res.output
+    installed = project / ".aeview" / "reviewers" / "rich"
+    assert (installed / "refs" / "schema.json").read_text() == '{"type": "string"}'
+    assert (installed / "refs" / "deep" / "notes.md").read_text() == "notes"
+    assert (installed / "docs" / "schema.json").exists()  # the alias is copied too
+    assert (installed / "run.sh").stat().st_mode & 0o111
+    fallback = Settings(fallback_reviewer_harnesses=[HarnessInstance(harness="codex", model="m")])
+    resolve_reviewer("rich", project, fallback)  # the custom-schemas path still resolves
+    shutil.rmtree(installed)
+    assert _run("install").exit_code == 0  # restore brings the nested files back too
+    assert (installed / "refs" / "deep" / "notes.md").read_text() == "notes"
+
+
+def test_update_rejects_an_upstream_that_no_longer_loads(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    before = _installed(project, "perf").read_text()
+    upstream.write("reviewers/perf/REVIEWER.md", _md("perf", extra="harneses: []\n"))  # typo key
+    upstream.commit()
+    res = _run("update", "-p", "-y")
+    assert res.exit_code == 2 and "invalid frontmatter" in res.output
+    assert _installed(project, "perf").read_text() == before
+    assert _run("check", "-p").exit_code == 1  # still reported as an available (broken) update
+
+
+def test_update_confirm_renders_an_unparseable_upstream(upstream, project, monkeypatch):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    upstream.write("reviewers/perf/REVIEWER.md", "---\nname: [unclosed\n---\nx\n")
+    upstream.commit()
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+    res = _run("update", "-p", input="n\n")
+    assert res.exception is None or isinstance(res.exception, SystemExit), res.output
+    assert "invalid REVIEWER.md" in res.output
+
+
+def test_oversized_reviewers_are_refused(upstream, project, monkeypatch):
+    from aeview import installer
+
+    monkeypatch.setattr(installer, "MAX_REVIEWER_FILES", 1)
+    upstream.write("reviewers/perf/extra.md", "x")
+    upstream.commit()
+    res = _run("add", f"{upstream.url}@perf", "-p", "-y")
+    assert res.exit_code == 2 and "(limit 1)" in res.output
+    assert not _installed(project, "perf").exists()
+    monkeypatch.setattr(installer, "MAX_REVIEWER_FILES", 200)
+    monkeypatch.setattr(installer, "MAX_REVIEWER_BYTES", 10)
+    res = _run("add", f"{upstream.url}@perf", "-p", "-y")
+    assert res.exit_code == 2 and "(limit 10)" in res.output
+
+
+def test_invalid_upstream_is_needs_attention_not_unreachable(upstream, project, monkeypatch):
+    from aeview import installer
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="CHANGED")
+    upstream.commit()
+    monkeypatch.setattr(installer, "MAX_REVIEWER_BYTES", 10)
+    res = _run("check", "-p", "--json")
+    assert res.exit_code == 1
+    assert json.loads(res.output)[0]["status"] == "invalid upstream"
+
+
+def test_local_source_inside_the_project_is_locked_relative(project):
+    vendor = project / "vendor"
+    (vendor / "mine").mkdir(parents=True)
+    (vendor / "mine" / "REVIEWER.md").write_text(_md("mine"))
+    assert _run("add", "./vendor", "-p", "-y").exit_code == 0  # single reviewer: no selection
+    assert _lock(project)["reviewers"]["mine"]["url"] == "vendor"
+    assert _run("check", "-p").exit_code == 0
+    (vendor / "mine" / "REVIEWER.md").write_text(_md("mine", body="NEW"))
+    assert _run("check", "-p").exit_code == 1
+
+
+def test_single_reviewer_source_needs_no_selection(upstream, project):
+    res = _run("add", f"{upstream.url}", "-p", "-y")
+    assert res.exit_code == 2  # two reviewers at the root: selection required
+    solo = upstream.path.parent / "solo"
+    (solo / "only").mkdir(parents=True)
+    (solo / "only" / "REVIEWER.md").write_text(_md("only"))
+    assert _run("add", str(solo), "-p", "-y").exit_code == 0
+    assert _installed(project, "only").exists()
+
+
+def test_flow_style_frontmatter_is_not_installable(upstream, project):
+    upstream.write(
+        "reviewers/flow/REVIEWER.md",
+        "---\n{name: flow, override-harnesses: [{harness: codex, model: m}]}\n---\nbody\n",
+    )
+    upstream.commit()
+    res = _run("add", f"{upstream.url}@flow", "-p", "-y")
+    assert res.exit_code == 2 and "block mapping" in res.output
+
+
+def test_rendering_strips_control_characters_from_source_text(upstream, project):
+    # YAML's own escapes put a real ESC and BEL into the parsed description.
+    upstream.write(
+        "reviewers/esc/REVIEWER.md", '---\nname: esc\ndescription: "a\\e[31mb\\ac"\n---\nx\n'
+    )
+    upstream.commit()
+    res = _run("add", upstream.url, "--list")
+    assert "\x1b[31m" not in res.output and "\x07" not in res.output
+    assert "a[31mbc" in res.output

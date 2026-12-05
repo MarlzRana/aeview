@@ -18,9 +18,10 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from .catalog import Candidate
+from .config import Settings
 from .contenthash import (
     REVIEWER_FILE,
     ReviewerFilesError,
@@ -32,6 +33,7 @@ from .contenthash import (
 )
 from .fetch import FetchError, checkout, resolve_remote
 from .lockfile import LockError, Scope, local_path_from_lock, local_url_for_lock, read_lock
+from .resolve import SAFE_REVIEWER_NAME, ResolveError, load_reviewer
 from .schema import ReviewerLock, ReviewerLockEntry
 from .sources import ParsedSource
 
@@ -39,11 +41,24 @@ MAX_REVIEWER_BYTES = 2 * 1024 * 1024
 MAX_REVIEWER_FILES = 200
 
 LocalState = Literal["ok", "modified", "missing"]
-UpstreamState = Literal["current", "changed", "gone", "unreachable"]
+# `invalid`: the source was reached but its reviewer can't be installed (too big, unreadable).
+UpstreamState = Literal["current", "changed", "gone", "unreachable", "invalid"]
 
 
 class InstallError(Exception):
     """One reviewer couldn't be installed/updated/restored/removed."""
+
+
+# Everything a single reviewer's install can raise; callers report it per reviewer and go on.
+INSTALL_ERRORS = (InstallError, ReviewerFilesError, ResolveError, OSError, ValueError)
+
+
+def _target(scope: Scope, name: str) -> Path:
+    """`scope.reviewers_dir / name`, refusing a name that could step outside it. Lock keys are
+    validated on read; this is the second guard at the point a path is actually built."""
+    if not SAFE_REVIEWER_NAME.fullmatch(name):
+        raise InstallError(f"refusing unsafe reviewer name {name!r}")
+    return scope.reviewers_dir / name
 
 
 # --- sources ---------------------------------------------------------------------------------
@@ -97,11 +112,11 @@ def _materialize(
 
 
 def _stage(scope: Scope, name: str) -> Path:
-    return scope.reviewers_dir / f".{name}.tmp-{uuid.uuid4().hex[:8]}"
+    return _target(scope, name).with_name(f".{name}.tmp-{uuid.uuid4().hex[:8]}")
 
 
 def _swap_in(scope: Scope, name: str, staged: Path) -> None:
-    target = scope.reviewers_dir / name
+    target = _target(scope, name)
     old = scope.reviewers_dir / f".{name}.old-{uuid.uuid4().hex[:8]}"
     if target.exists():
         os.replace(target, old)
@@ -127,13 +142,18 @@ def sweep(scope: Scope) -> None:
                 os.replace(child, target)
 
 
-def _install_from(scope: Scope, src: Path, root: Path, name: str, source_name: str) -> str:
-    """Stage, swap in, and hash one reviewer; keeps the existing dir's `override-harnesses:`."""
-    existing = scope.reviewers_dir / name / REVIEWER_FILE
+def _install_from(
+    scope: Scope, src: Path, root: Path, name: str, source_name: str, settings: Settings
+) -> str:
+    """Stage, validate, swap in, and hash one reviewer; keeps the existing dir's
+    `override-harnesses:`. The staged copy must load exactly as `aeview run` would load it, so a
+    broken upstream never replaces a working reviewer (or becomes the locked hash)."""
+    existing = _target(scope, name) / REVIEWER_FILE
     override = extract_override(existing.read_text(encoding="utf-8")) if existing.is_file() else ""
     staged = _stage(scope, name)
     try:
         _materialize(src, root, staged, name, source_name, override)
+        load_reviewer(staged, name, settings)
         digest = hash_reviewer_dir(staged)
         _swap_in(scope, name, staged)
     except BaseException:
@@ -150,16 +170,21 @@ def _upstream_hash(src: Path, root: Path, name: str, source_name: str) -> str:
 
 
 def local_state(scope: Scope, name: str, entry: ReviewerLockEntry) -> LocalState:
-    path = scope.reviewers_dir / name
+    path = _target(scope, name)
     if not (path / REVIEWER_FILE).is_file():
         return "missing"
     try:
         return "ok" if hash_reviewer_dir(path) == entry.hash else "modified"
-    except ReviewerFilesError:
-        return "modified"
+    except ReviewerFilesError, ValueError:
+        return "modified"  # unreadable, or a frontmatter layout the hash can't strip
 
 
-def install_info(reviewer_dir: Path) -> tuple[ReviewerLockEntry, LocalState] | None:
+class InstallInfo(NamedTuple):
+    entry: ReviewerLockEntry
+    state: LocalState
+
+
+def install_info(reviewer_dir: Path) -> InstallInfo | None:
     """The lock entry + local state for a walk-up reviewer dir (`<root>/.aeview/reviewers/<name>`),
     or None when it isn't installed by aeview (or its lock is unreadable — doctor reports that)."""
     root = reviewer_dir.parents[2]
@@ -168,7 +193,9 @@ def install_info(reviewer_dir: Path) -> tuple[ReviewerLockEntry, LocalState] | N
         entry = read_lock(scope).reviewers.get(reviewer_dir.name)
     except LockError:
         return None
-    return None if entry is None else (entry, local_state(scope, reviewer_dir.name, entry))
+    return (
+        None if entry is None else InstallInfo(entry, local_state(scope, reviewer_dir.name, entry))
+    )
 
 
 # --- add -------------------------------------------------------------------------------------
@@ -203,7 +230,7 @@ def plan_add(
     items: list[AddItem] = []
     for candidate in selected:
         name = rename or candidate.name
-        exists = (scope.reviewers_dir / name).exists()
+        exists = _target(scope, name).exists()
         entry = lock.reviewers.get(name)
         item = AddItem(candidate, name, replaces=exists)
         if exists and not force:
@@ -229,9 +256,11 @@ def _modified_msg(name: str) -> str:
     )
 
 
-def add_one(scope: Scope, lock: ReviewerLock, tree: SourceTree, item: AddItem) -> ReviewerLockEntry:
+def add_one(
+    scope: Scope, lock: ReviewerLock, tree: SourceTree, item: AddItem, settings: Settings
+) -> ReviewerLockEntry:
     candidate = item.candidate
-    digest = _install_from(scope, candidate.path, tree.root, item.name, candidate.name)
+    digest = _install_from(scope, candidate.path, tree.root, item.name, candidate.name, settings)
     entry = ReviewerLockEntry(
         source=tree.parsed.display,
         source_type=tree.parsed.type,
@@ -264,14 +293,16 @@ class EntryStatus:
     entry: ReviewerLockEntry
     local: LocalState
     upstream: UpstreamState = "current"
+    upstream_error: str | None = None  # why upstream is unreachable/invalid
     new_commit: str | None = None  # the commit upstream is at, when it moved
-    error: str | None = None
-    updated: bool = False
+    # Set only for `changed`, or `current` at a moved commit: where `apply_update` installs from.
     upstream_src: Upstream | None = None
+    updated: bool = False  # apply_update installed upstream
+    apply_error: str | None = None  # apply_update refused or failed
 
     @property
     def needs_attention(self) -> bool:
-        return self.local != "ok" or self.upstream != "current" or self.error is not None
+        return self.local != "ok" or self.upstream != "current" or self.apply_error is not None
 
 
 def select_entries(lock: ReviewerLock, names: list[str] | None) -> list[str]:
@@ -307,7 +338,7 @@ def inspected(scope: Scope, lock: ReviewerLock, names: list[str]) -> Iterator[li
                 root = stack.enter_context(checkout(remote.url, remote.commit))
             except FetchError as exc:
                 for st in group:
-                    st.upstream, st.error = "unreachable", str(exc)
+                    st.upstream, st.upstream_error = "unreachable", str(exc)
                 continue
             _assess(group, root, remote.commit)
         yield statuses
@@ -325,14 +356,16 @@ def _assess(group: list[EntryStatus], root: Path, commit: str | None) -> None:
         source_name = st.entry.source_name or st.name
         try:
             changed = _upstream_hash(src, root, st.name, source_name) != st.entry.hash
-        except (InstallError, ReviewerFilesError, OSError, ValueError) as exc:
-            st.upstream, st.error = "unreachable", str(exc)
+        except INSTALL_ERRORS as exc:
+            st.upstream, st.upstream_error = "invalid", str(exc)
             continue
         st.upstream = "changed" if changed else "current"
         st.upstream_src = Upstream(src, root, commit)
 
 
-def apply_update(scope: Scope, lock: ReviewerLock, st: EntryStatus, *, force: bool) -> None:
+def apply_update(
+    scope: Scope, lock: ReviewerLock, st: EntryStatus, settings: Settings, *, force: bool
+) -> None:
     """Install `st`'s inspected upstream (inside its `inspected` block). Content-unchanged entries
     only get their commit bumped; a modified local copy is an error without `force`."""
     up = st.upstream_src
@@ -343,12 +376,13 @@ def apply_update(scope: Scope, lock: ReviewerLock, st: EntryStatus, *, force: bo
             lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit})
         return
     if st.local == "modified" and not force:
-        st.error = _modified_msg(st.name)
+        st.apply_error = _modified_msg(st.name)
         return
+    source_name = st.entry.source_name or st.name
     try:
-        digest = _install_from(scope, up.src, up.root, st.name, st.entry.source_name or st.name)
-    except (InstallError, ReviewerFilesError, OSError, ValueError) as exc:
-        st.error = str(exc)
+        digest = _install_from(scope, up.src, up.root, st.name, source_name, settings)
+    except INSTALL_ERRORS as exc:
+        st.apply_error = str(exc)
         return
     lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit, "hash": digest})
     st.updated, st.local = True, "ok"
@@ -364,7 +398,9 @@ class RestoreResult:
     error: str | None = None
 
 
-def restore(scope: Scope, lock: ReviewerLock, *, force: bool) -> list[RestoreResult]:
+def restore(
+    scope: Scope, lock: ReviewerLock, settings: Settings, *, force: bool
+) -> list[RestoreResult]:
     """Bring every locked reviewer back to exactly what the lock records: fetch at the locked
     commit and require the locked hash. Never writes the lock (so it's inherently frozen)."""
     results: dict[str, RestoreResult] = {}
@@ -382,7 +418,8 @@ def restore(scope: Scope, lock: ReviewerLock, *, force: bool) -> list[RestoreRes
         try:
             with _locked_tree(scope, source_type, url, commit) as root:
                 for name in names:
-                    results[name] = _restore_one(scope, lock.reviewers[name], name, root)
+                    entry = lock.reviewers[name]
+                    results[name] = _restore_one(scope, entry, name, root, settings)
         except (FetchError, InstallError) as exc:
             for name in names:
                 results[name] = RestoreResult(name, "error", str(exc))
@@ -403,7 +440,9 @@ def _locked_tree(scope: Scope, source_type: str, url: str, commit: str | None) -
         yield root
 
 
-def _restore_one(scope: Scope, entry: ReviewerLockEntry, name: str, root: Path) -> RestoreResult:
+def _restore_one(
+    scope: Scope, entry: ReviewerLockEntry, name: str, root: Path, settings: Settings
+) -> RestoreResult:
     src = root / entry.path
     source_name = entry.source_name or name
     if not (src / REVIEWER_FILE).is_file() or not src.resolve().is_relative_to(root.resolve()):
@@ -415,8 +454,8 @@ def _restore_one(scope: Scope, entry: ReviewerLockEntry, name: str, root: Path) 
             return RestoreResult(
                 name, "error", "source content doesn't match the lock hash (run `aeview update`)"
             )
-        _install_from(scope, src, root, name, source_name)
-    except (InstallError, ReviewerFilesError, OSError, ValueError) as exc:
+        _install_from(scope, src, root, name, source_name, settings)
+    except INSTALL_ERRORS as exc:
         return RestoreResult(name, "error", str(exc))
     return RestoreResult(name, "restored")
 
@@ -435,7 +474,7 @@ def plan_remove(scope: Scope, lock: ReviewerLock, names: list[str]) -> RemovePla
     for name in names:
         if name in lock.reviewers:
             plan.names.append(name)
-        elif (scope.reviewers_dir / name).exists():
+        elif SAFE_REVIEWER_NAME.fullmatch(name) and _target(scope, name).exists():
             plan.errors.append(
                 f"'{name}' isn't managed by aeview (no lock entry); delete "
                 f"{scope.reviewers_dir / name} yourself"
@@ -446,7 +485,7 @@ def plan_remove(scope: Scope, lock: ReviewerLock, names: list[str]) -> RemovePla
 
 
 def remove_one(scope: Scope, lock: ReviewerLock, name: str) -> None:
-    target = scope.reviewers_dir / name
+    target = _target(scope, name)
     if target.exists():
         # Swap aside first so a crash mid-delete can't leave a half-deleted, still-discoverable dir.
         aside = scope.reviewers_dir / f".{name}.tmp-{uuid.uuid4().hex[:8]}"

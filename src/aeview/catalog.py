@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Settings
+from .contenthash import strip_override
 from .resolve import (
     RESERVED_REVIEWER_NAMES,
     REVIEWER_FILE,
@@ -61,9 +62,13 @@ def _load(path: Path, name: str, settings: Settings) -> tuple[Reviewer | None, s
     if name in RESERVED_REVIEWER_NAMES:
         return None, f"'{name}' is a reserved reviewer name"
     try:
-        return load_reviewer(path, name, settings), None
-    except ResolveError as exc:
+        reviewer = load_reviewer(path, name, settings)
+        # Install rewrites the frontmatter as text (drop upstream's override, --rename); reject a
+        # layout that can't be rewritten safely now rather than mangling it at install time.
+        strip_override((path / REVIEWER_FILE).read_text(encoding="utf-8"))
+    except (ResolveError, OSError, ValueError) as exc:  # ValueError: an unsafe layout
         return None, str(exc)
+    return reviewer, None
 
 
 def discover(root: Path, subpath: str | None, settings: Settings) -> Catalog:
@@ -117,4 +122,4 @@ def discover(root: Path, subpath: str | None, settings: Settings) -> Catalog:
 
 
 def _rel(path: Path, root: Path) -> str:
-    return path.relative_to(root).as_posix() or "."
+    return path.relative_to(root).as_posix()

@@ -336,8 +336,8 @@ validated exactly as `aeview run` would, and anything that links outside the sou
 ### Updating, local edits, and restoring
 
 `aeview check` compares every installed reviewer with its source (both scopes unless `-p`/`-g`): exit
-`0` when everything is current, `1` when something has an update, has local edits, is missing, or
-is gone upstream, and `2` when a source is unreachable. `--json` gives the same as data.
+`0` when everything is current, `1` when something has an update, has local edits, is missing, is
+gone upstream, or can no longer be installed from upstream, and `2` when a source is unreachable. `--json` gives the same as data.
 
 `aeview update [names…]` installs the latest content from each reviewer's ref, after showing what
 changes — including any change to its `harnesses:` or `auto-activate-paths`. A new upstream commit
@@ -376,8 +376,10 @@ from anything a source ships (a publisher can't pre-set yours).
 
 Put reviewers in `reviewers/<name>/REVIEWER.md` (or `.aeview/reviewers/<name>/`, which is also what
 your own repo runs) with any supporting files beside them, and tag releases so people can pin
-`owner/repo#v1.0.0`. Keep a reviewer under 200 files and 2 MiB. Don't ship `override-harnesses:` —
-it's dropped on install.
+`owner/repo#v1.0.0`. Keep a reviewer under 200 files and 2 MiB, and write its frontmatter in block
+style (one key per line, not `{name: …}`). Don't ship `override-harnesses:` — it's dropped on
+install. An update that no longer loads (bad frontmatter, a broken custom schema) is refused and
+leaves the installed copy alone.
 
 ### Lock file content hash
 

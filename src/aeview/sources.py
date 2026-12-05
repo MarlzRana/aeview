@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeIs
 from urllib.parse import unquote, urlsplit
 
 SourceType = Literal["github", "git", "local"]
@@ -42,7 +42,7 @@ class ParsedSource:
     selector: str | None = None  # the `@reviewer` part
 
 
-def is_commit_sha(ref: str | None) -> bool:
+def is_commit_sha(ref: str | None) -> TypeIs[str]:
     return ref is not None and _COMMIT_SHA.fullmatch(ref) is not None
 
 
@@ -87,7 +87,9 @@ def _reject_credentials(url: str) -> None:
         )
 
 
-def _github(owner: str, repo: str, ref: str | None, subpath: str | None, selector: str | None):
+def _github(
+    owner: str, repo: str, ref: str | None, subpath: str | None, selector: str | None
+) -> ParsedSource:
     repo = repo.removesuffix(".git")
     return ParsedSource(
         type="github",

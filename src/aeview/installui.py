@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import sys
+from pathlib import Path
 
 from rich.console import Console
 from rich.panel import Panel
@@ -17,10 +18,11 @@ from rich.table import Table
 from rich.text import Text
 
 from .catalog import Candidate, Catalog
-from .contenthash import reviewer_files
+from .config import HarnessInstance
+from .contenthash import REVIEWER_FILE, reviewer_files
 from .installer import AddItem, EntryStatus, SourceTree
 from .lockfile import Scope, ScopeKind
-from .resolve import parse_reviewer
+from .resolve import ResolveError, ReviewerFrontMatter, parse_reviewer
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 TRUST_WARNING = (
@@ -107,21 +109,42 @@ def confirm(console: Console, question: str) -> bool:
     return Confirm.ask(question, default=False, console=console)
 
 
-def _harness_cell(item: AddItem, scope: Scope) -> Text:
-    front, _ = parse_reviewer(item.candidate.path / "REVIEWER.md")
-    if front.harnesses:
-        cell = safe(", ".join(f"{h.harness}:{h.model}" for h in front.harnesses))
-    else:
-        cell = Text("(fallbackReviewerHarnesses)", style="dim")
+def _front(path: Path) -> ReviewerFrontMatter | None:
+    """A REVIEWER.md's frontmatter, or None when it doesn't parse — an upstream commit or a local
+    edit can break it, and the confirm screens must render that, not crash on it."""
+    try:
+        return parse_reviewer(path)[0]
+    except ResolveError:
+        return None
+
+
+_INVALID = Text("invalid REVIEWER.md", style="red")
+
+
+def _harness_list(harnesses: list[HarnessInstance] | None) -> str:
+    if not harnesses:
+        return "(fallbackReviewerHarnesses)"
+    return ", ".join(f"{h.harness}:{h.model}" for h in harnesses)
+
+
+def _harness_cell(item: AddItem, scope: Scope, front: ReviewerFrontMatter) -> Text:
+    cell = safe(_harness_list(front.harnesses))
+    if not front.harnesses:
+        cell.stylize("dim")
     if front.override_harnesses:
         cell.append("\nupstream override-harnesses dropped", style="yellow")
-    existing = scope.reviewers_dir / item.name / "REVIEWER.md"
-    if item.replaces and existing.is_file():
-        mine, _ = parse_reviewer(existing)
-        if mine.override_harnesses:
-            kept = ", ".join(f"{h.harness}:{h.model}" for h in mine.override_harnesses)
-            cell.append("\nyour override kept: ", style="green")
-            cell.append_text(safe(kept))
+    mine = _front(scope.reviewers_dir / item.name / REVIEWER_FILE) if item.replaces else None
+    if mine is not None and mine.override_harnesses:
+        cell.append("\nyour override kept: ", style="green")
+        cell.append_text(safe(_harness_list(mine.override_harnesses)))
+    return cell
+
+
+def _auto_cell(globs: list[str] | None) -> Text:
+    if not globs:
+        return Text("—", style="dim")
+    cell = safe("\n".join(globs))
+    cell.stylize("yellow")
     return cell
 
 
@@ -140,25 +163,24 @@ def render_add_summary(
     table.add_column("Auto-runs on")
     table.add_column("Files")
     table.add_column("Action")
+    auto_runs = False
     for item in items:
-        front, _ = parse_reviewer(item.candidate.path / "REVIEWER.md")
         name = safe(item.name)
         if item.name != item.candidate.name:
-            name.append_text(Text(f"\n(was {item.candidate.name})", style="dim"))
-        auto = (
-            Text("\n".join(front.auto_activate_paths), style="yellow")
-            if front.auto_activate_paths
-            else Text("—", style="dim")
-        )
-        table.add_row(
-            name,
-            _harness_cell(item, scope),
-            auto,
-            _files_cell(item, tree),
-            "replace" if item.replaces else "new",
-        )
+            name.append_text(Text("\n(was ", style="dim"))
+            name.append_text(safe(item.candidate.name))
+            name.append(")", style="dim")
+        front = _front(item.candidate.path / REVIEWER_FILE)
+        if front is None:
+            harnesses, auto = _INVALID, _INVALID
+        else:
+            harnesses = _harness_cell(item, scope, front)
+            auto = _auto_cell(front.auto_activate_paths)
+            auto_runs = auto_runs or bool(front.auto_activate_paths)
+        action = "replace" if item.replaces else "new"
+        table.add_row(name, harnesses, auto, _files_cell(item, tree), action)
     console.print(table)
-    if any(parse_reviewer(i.candidate.path / "REVIEWER.md")[0].auto_activate_paths for i in items):
+    if auto_runs:
         console.print(
             Text(
                 "Auto-runs on: these reviewers run on a bare `aeview run` when matching files "
@@ -170,10 +192,8 @@ def render_add_summary(
     console.print(f"Target: {scope.label}")
 
 
-def _harness_list(front_harnesses: list | None) -> str:
-    if not front_harnesses:
-        return "(fallback)"
-    return ", ".join(f"{h.harness}:{h.model}" for h in front_harnesses)
+def _changed(old: str, new: str) -> Text:
+    return Text.assemble(("changed: ", "bold yellow"), safe(old), " -> ", safe(new))
 
 
 def render_update_summary(console: Console, changed: list[EntryStatus], scope: Scope) -> None:
@@ -185,22 +205,24 @@ def render_update_summary(console: Console, changed: list[EntryStatus], scope: S
     table.add_column("Harnesses")
     table.add_column("Auto-runs on")
     for st in changed:
-        assert st.upstream_src is not None
-        new, _ = parse_reviewer(st.upstream_src.src / "REVIEWER.md")
-        installed = scope.reviewers_dir / st.name / "REVIEWER.md"
-        old = parse_reviewer(installed)[0] if installed.is_file() else None
         old_commit = (st.entry.commit or "")[:7] or "—"
         new_commit = (st.new_commit or "")[:7] or "local"
-        harnesses = safe(_harness_list(new.harnesses))
-        if old is not None and _harness_list(old.harnesses) != _harness_list(new.harnesses):
-            harnesses = Text.assemble(
-                ("changed: ", "bold yellow"), safe(_harness_list(old.harnesses)), " -> ", harnesses
-            )
-        auto_new = "\n".join(new.auto_activate_paths or []) or "—"
-        auto = safe(auto_new)
-        if old is not None and (old.auto_activate_paths or []) != (new.auto_activate_paths or []):
-            auto = Text.assemble(("changed: ", "bold yellow"), safe(auto_new))
+        new = _front(st.upstream_src.src / REVIEWER_FILE) if st.upstream_src else None
+        old = _front(scope.reviewers_dir / st.name / REVIEWER_FILE)
+        if new is None:
+            harnesses, auto = _INVALID, _INVALID
+        else:
+            new_h, new_auto = _harness_list(new.harnesses), "\n".join(new.auto_activate_paths or [])
+            harnesses, auto = safe(new_h), _auto_cell(new.auto_activate_paths)
+            if old is not None and _harness_list(old.harnesses) != new_h:
+                harnesses = _changed(_harness_list(old.harnesses), new_h)
+            if old is not None and (old.auto_activate_paths or []) != (
+                new.auto_activate_paths or []
+            ):
+                old_auto = "\n".join(old.auto_activate_paths or []) or "—"
+                auto = _changed(old_auto, new_auto or "—")
         if st.local == "modified":
+            harnesses = harnesses.copy()
             harnesses.append("\nlocal edits (needs --force)", style="red")
         table.add_row(safe(st.name), f"{old_commit} -> {new_commit}", harnesses, auto)
     console.print(table)
@@ -210,21 +232,20 @@ _STATUS_STYLE = {
     "up-to-date": "green",
     "updated": "green",
     "update available": "yellow",
-    "modified": "red",
-    "missing": "red",
-    "gone upstream": "red",
-    "unreachable": "red",
-    "error": "red",
 }
 
 
 def status_label(st: EntryStatus) -> str:
+    """One label per entry. An apply outcome (updated / error) wins, then why upstream couldn't
+    be compared, then the local state, then whether there's an update."""
     if st.updated:
         return "updated"
-    if st.error and st.upstream != "unreachable":
+    if st.apply_error:
         return "error"
     if st.upstream == "unreachable":
         return "unreachable"
+    if st.upstream == "invalid":
+        return "invalid upstream"
     if st.upstream == "gone":
         return "gone upstream"
     if st.local == "missing":
@@ -247,8 +268,9 @@ def render_statuses(console: Console, rows: list[tuple[Scope, EntryStatus]]) -> 
         style = _STATUS_STYLE.get(label.split(" + ")[0], "red")
         source = st.entry.source + (f"@{st.entry.commit[:7]}" if st.entry.commit else "")
         status = Text(label, style=style)
-        if st.error:
-            status.append("\n")
-            status.append_text(safe(st.error))
+        for detail in (st.upstream_error, st.apply_error):
+            if detail:
+                status.append("\n")
+                status.append_text(safe(detail))
         table.add_row(safe(st.name), scope.kind, safe(source), status)
     console.print(table)

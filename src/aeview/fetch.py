@@ -8,8 +8,8 @@ SSH setup does the authenticating — aeview never reads or records a token.
 
 from __future__ import annotations
 
+import os
 import re
-import shutil
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -21,6 +21,28 @@ from .sources import is_commit_sha
 
 GIT_TIMEOUT_S = 300.0
 _GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+# `git rev-parse --local-env-vars`: inherited from a hook or wrapper, these would point the child
+# git at the *caller's* repository (fetching into its .git, checking out over its worktree)
+# instead of the temp dir.
+_REPO_LOCAL_ENV = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    }
+)
 _GIT = (
     "git",
     "-c",
@@ -47,8 +69,13 @@ class Remote:
     commit: str
 
 
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _REPO_LOCAL_ENV}
+    return env | _GIT_ENV
+
+
 def _git(args: list[str], cwd: Path | None = None) -> str:
-    res = run_sync([*_GIT, *args], cwd=cwd, timeout=GIT_TIMEOUT_S, env=_GIT_ENV)
+    res = run_sync([*_GIT, *args], cwd=cwd, timeout=GIT_TIMEOUT_S, env=_git_env())
     if res.returncode == TIMED_OUT:
         raise FetchError(f"git {args[0]} timed out after {GIT_TIMEOUT_S:.0f}s")
     if res.returncode != 0:
@@ -80,11 +107,10 @@ def _pick_commit(listing: str, ref: str | None) -> str | None:
 def resolve_remote(url: str, ref: str | None) -> Remote:
     """Resolve `ref` (None = the default branch) to a commit, trying each candidate URL. A full
     commit SHA is a pin: it resolves to itself without asking the remote."""
+    if is_commit_sha(ref):
+        return Remote(url=url, commit=ref)
     errors: list[str] = []
     for candidate in candidate_urls(url):
-        if is_commit_sha(ref):
-            assert ref is not None
-            return Remote(url=candidate, commit=ref)
         patterns = (
             ["HEAD"]
             if ref is None
@@ -106,8 +132,8 @@ def resolve_remote(url: str, ref: str | None) -> Remote:
 def checkout(url: str, commit: str) -> Iterator[Path]:
     """Check `commit` out of `url` into a temp dir (removed on exit). For a pinned SHA that
     `resolve_remote` didn't verify, the SSH fallback is tried here too."""
-    tmp = Path(tempfile.mkdtemp(prefix="aeview-src-"))
-    try:
+    with tempfile.TemporaryDirectory(prefix="aeview-src-", ignore_cleanup_errors=True) as name:
+        tmp = Path(name)
         _git(["init", "-q", str(tmp)])
         errors: list[str] = []
         for candidate in candidate_urls(url):
@@ -120,5 +146,3 @@ def checkout(url: str, commit: str) -> Iterator[Path]:
             raise FetchError(f"cannot fetch commit {commit[:12]}: {'; '.join(errors)}")
         _git(["checkout", "-q", "FETCH_HEAD"], tmp)
         yield tmp
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)

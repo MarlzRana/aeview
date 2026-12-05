@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+import subprocess
+
+import pytest
+
+from aeview import fetch
+from aeview.fetch import FetchError, candidate_urls, checkout, resolve_remote
+
+_SHA = "a" * 40
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    _git(r, "commit", "-q", "--allow-empty", "-m", "one")
+    return r
+
+
+def test_candidate_urls_adds_ssh_only_for_github_https():
+    assert candidate_urls("https://github.com/o/r.git") == [
+        "https://github.com/o/r.git",
+        "git@github.com:o/r.git",
+    ]
+    assert candidate_urls("https://gitlab.com/o/r.git") == ["https://gitlab.com/o/r.git"]
+    assert candidate_urls("git@github.com:o/r.git") == ["git@github.com:o/r.git"]
+
+
+def test_pick_commit_precedence():
+    listing = "\n".join(
+        [
+            "1" * 40 + "\tHEAD",
+            "2" * 40 + "\trefs/heads/v1",
+            "3" * 40 + "\trefs/tags/v1",
+            "4" * 40 + "\trefs/tags/v1^{}",
+            "5" * 40 + "\trefs/tags/v2",
+            "6" * 40 + "\trefs/tags/v2^{}",
+            "7" * 40 + "\trefs/tags/light",
+        ]
+    )
+    pick = fetch._pick_commit
+    assert pick(listing, None) == "1" * 40
+    assert pick(listing, "v1") == "2" * 40  # a branch beats a same-named tag
+    assert pick(listing, "v2") == "6" * 40  # an annotated tag resolves to its peeled commit
+    assert pick(listing, "light") == "7" * 40  # a lightweight tag has no peeled line
+    assert pick(listing, "nope") is None
+
+
+def test_sha_pin_never_asks_the_remote(monkeypatch):
+    monkeypatch.setattr(fetch, "_git", lambda *a, **k: pytest.fail("git was called"))
+    assert resolve_remote("https://github.com/o/r.git", _SHA).commit == _SHA
+
+
+def test_named_branch_and_annotated_tag_resolve_to_commits(repo):
+    tagged = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "release")
+    _git(repo, "checkout", "-q", "-b", "dev")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "two")
+    dev = _git(repo, "rev-parse", "HEAD")
+    url = f"file://{repo}"
+    assert resolve_remote(url, "dev").commit == dev
+    assert resolve_remote(url, "v1.0.0").commit == tagged  # not the tag object
+    with pytest.raises(FetchError, match="no branch or tag named 'nope'"):
+        resolve_remote(url, "nope")
+    with checkout(url, tagged) as root:
+        assert _git(root, "rev-parse", "HEAD") == tagged
+
+
+def test_inherited_repo_env_cannot_redirect_git(repo, tmp_path, monkeypatch):
+    # Inside a git hook GIT_DIR/GIT_WORK_TREE point at the caller's repo; a checkout must still
+    # land in its own temp dir and leave that repo untouched.
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    _git(victim, "init", "-q", "-b", "main")
+    _git(victim, "commit", "-q", "--allow-empty", "-m", "mine")
+    before = _git(victim, "rev-parse", "HEAD")
+    monkeypatch.setenv("GIT_DIR", str(victim / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(victim))
+    url = f"file://{repo}"
+    commit = resolve_remote(url, None).commit
+    with checkout(url, commit) as root:
+        assert root != victim
+    monkeypatch.delenv("GIT_DIR")
+    monkeypatch.delenv("GIT_WORK_TREE")
+    assert _git(victim, "rev-parse", "HEAD") == before
+    assert _git(victim, "status", "--porcelain") == ""
