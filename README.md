@@ -150,6 +150,40 @@ Notes:
 - **`--allow-conflicts`** reviews despite an in-progress merge/rebase (refused by default).
 - Base resolution order: explicit value → the PR base → `origin/HEAD` → `main`/`master`/`trunk`.
 
+### Reviewing a PR from a worktree
+
+`--scope pr` takes the diff from GitHub, but reviewers read surrounding files from the tree you run
+in, which may not be the PR's. Add `--worktree` (with an explicit number, `--scope pr:<n>`) to
+review from a detached worktree on the PR head instead:
+
+```sh
+aeview run --scope pr:62 --worktree --post-comments
+```
+
+aeview fetches `pull/<n>/head` from `origin` (into `refs/aeview/pr/<n>`), then creates
+`~/.aeview/worktrees/<repo>-pr-<n>`, or moves it to the latest head if it already exists, discarding
+anything left in it. Your checkout is untouched. Git hooks, submodule recursion, and LFS filters are
+disabled for the checkout (LFS files stay pointer files).
+
+- **The whole run happens inside it**: reviewer discovery, `.aeviewignore`, `DEDUPLICATION.md`, and
+  the harnesses. So a PR that changes a reviewer is reviewed by its own version, and the PR's author
+  controls its review's config: don't rely on `--worktree` for PRs from people you don't trust. The
+  walk-up starts from the worktree, so `.aeview/` folders between your repo and home (e.g.
+  `~/gh/org/.aeview/`) don't apply; only the repo's own and `~/.aeview` do.
+- **The diff and the files are the same commit.** If the PR is pushed to while aeview is setting up,
+  the run stops with an error before reviewing; re-run it.
+- **One worktree per PR, reused and never deleted.** Remove it with `git worktree remove`, and its
+  fetched head with `git update-ref -d refs/aeview/pr/<n>`.
+- **A run locks the worktree** from before the refresh until it exits, with an OS file lock on
+  `<repo>-pr-<n>.lock` next to it (outside the tree, so reviewers never see it). A second run of the
+  same PR stops at once with an error naming the run that holds it, rather than moving the tree
+  under that run. The OS releases the lock whenever the holder's process ends, even if it's killed,
+  so it can't go stale; a hung run holds it until you kill it.
+- **`aeview resume`** of a `--worktree` run takes the same lock and moves the worktree back to the
+  commit that run reviewed, so a later run of the PR can't change what the resumed reviewers read.
+
+`--worktree` assumes `origin` hosts the PR, and `--dry-run` still creates or refreshes the worktree.
+
 ### Posting the review to a PR
 
 With `--scope pr`, add `--post-comments` to publish the merged review onto the PR on GitHub (via
@@ -429,7 +463,7 @@ are camelCase; the JSON run artifacts (`report.json`, `review.json`) use snake_c
 | `aeview version` | Print the version. |
 
 Common `run` flags: `--scope`, `--reviewers`, `--include-dirty`, `--allow-conflicts`,
-`--post-comments` (with `--scope pr`), `--dry-run`, `--json`. Most commands accept `--json` for
+`--post-comments` (with `--scope pr`), `--worktree` (with `--scope pr:<n>`), `--dry-run`, `--json`. Most commands accept `--json` for
 machine-readable output.
 
 ## The report & exit codes

@@ -27,12 +27,12 @@ follow it: honor `--checkout`, else offer new-worktree (recommended) / current /
 
 ## 3. Run the review (prefer the background)
 
-From the chosen location (the PR worktree, the current repo, or wherever you are for no-checkout).
+From the repo (add `--worktree` for the new-worktree choice), or wherever you are for no-checkout.
 Always pass `--json` (these skills are agent-driven; the JSON gate is the reliable contract). A full
 panel takes a few minutes, so **run it as a background task** rather than blocking:
 
 ```bash
-aeview run --scope pr:<n> --json [--reviewers …] [flags]
+aeview run --scope pr:<n> --json [--worktree] [--reviewers …] [flags]
 ```
 
 It prints its run id on stderr; let it finish (`aeview status <run-id> --wait`), then read the JSON

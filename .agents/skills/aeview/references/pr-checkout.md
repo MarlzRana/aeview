@@ -16,23 +16,16 @@ If a `--checkout new|current|none` argument was given, honor it. Otherwise ask w
 
 ## New worktree (per-PR, reused, kept)
 
-[Run the bundled worktree script](../scripts/pr-worktree.sh). It fetches the PR head, creates or
-refreshes a per-PR worktree under `~/.aeview/worktrees/<repo>-pr-<n>`, and prints its path:
+Add `--worktree` and run from the repo as usual. aeview fetches the PR head, creates or refreshes
+`~/.aeview/worktrees/<repo>-pr-<n>`, and runs the whole review from inside it:
 
 ```bash
-wt=$(../scripts/pr-worktree.sh <n>)
+aeview run --scope "pr:<n>" --worktree --json [--reviewers …] [flags]
 ```
 
-(If `origin` is not the repo hosting the PR, the `pull/<n>/head` fetch fails — fetch the PR head
-from the correct remote first; `gh pr view <n> --json headRepository` shows it.)
-
-Then run the review **from the worktree** and present its output verbatim:
-
-```bash
-( cd "$wt" && aeview run --scope "pr:<n>" --json [--reviewers …] [flags] )
-```
-
-Leave the worktree in place — it is reused on the next review of this PR.
+It needs an explicit PR number and assumes `origin` hosts the PR. If the fetch fails because the PR
+lives on another remote, fall back to **Current worktree**. The worktree is kept and reused on the
+next review of this PR.
 
 ## Current worktree
 

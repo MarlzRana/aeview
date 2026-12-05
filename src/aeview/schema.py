@@ -260,6 +260,7 @@ class Invocation(BaseModel):
     reviewers: list[str]
     scope: ScopeSpec
     post_comments: bool = False
+    worktree: bool = False  # ran in aeview's own PR worktree (`run --worktree`), which it may reset
 
 
 class RosterEntry(BaseModel):
@@ -355,6 +356,18 @@ class PrPost(BaseModel):
     progress_comment_id: int | None = None
     review_attempted: bool = False
     review_url: str | None = None
+
+
+class WorktreeLockHolder(BaseModel):
+    """Who holds a `--worktree` review worktree's lock, in `<worktree>.lock` (for a second run's
+    error message; the flock itself is the lock). `run_id` is None for a dry run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str | None
+    pid: int
+    head_sha: str | None = None
+    started_at: str
 
 
 class RunManifest(BaseModel):

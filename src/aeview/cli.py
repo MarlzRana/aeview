@@ -88,8 +88,16 @@ from .schema import (
     ScopeSpec,
     compose_review_schema,
 )
-from .scope import ResolvedScope, ScopeError, parse_scope, repo_root
+from .scope import ResolvedScope, ScopeError, await_push_and_notice, parse_scope, repo_root
 from .scope import resolve as resolve_scope
+from .worktree import (
+    WorktreeBusyError,
+    WorktreeLock,
+    acquire_lock,
+    pr_worktree_path,
+    prepare_pr_worktree,
+    repin_worktree,
+)
 
 app = typer.Typer(
     name="aeview",
@@ -142,6 +150,7 @@ def doctor() -> None:
 
 @app.command()
 def run(
+    ctx: typer.Context,
     scope: Annotated[
         str,
         typer.Option(
@@ -196,6 +205,15 @@ def run(
             "per run, via `gh`). Needs an open PR and authenticated `gh`.",
         ),
     ] = False,
+    worktree: Annotated[
+        bool,
+        typer.Option(
+            "--worktree",
+            help="Only with --scope pr:<n>: review from a per-PR worktree on the PR head "
+            "(~/.aeview/worktrees/<repo>-pr-<n>, reused and kept), so reviewers read the "
+            "PR's files.",
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option(
@@ -208,10 +226,25 @@ def run(
     """Run reviewers over a scope and emit a merged report."""
     cwd = Path.cwd()
     settings = load_settings()
+    run_id = new_run_id()
     try:
         names = _split_reviewers(reviewers)
         stype, value = parse_scope(scope)
         _validate_post_comments(post_comments, stype)
+        pr_worktree: _PrWorktree | None = None
+        push_notice: str | None = None
+        if worktree:
+            value = _worktree_pr_number(stype, value)
+            # The wait for a just-pushed head needs the user's branch; the worktree is detached, so
+            # it's a no-op there. Run it here, before the fetch, so the fetch sees the pushed head.
+            push_notice = None if dry_run else await_push_and_notice(cwd, value)
+            # Held from before the refresh until exit, so another run can't move the tree under us;
+            # the context's teardown runs on every exit path, typer.Exit and errors included.
+            lock = acquire_lock(pr_worktree_path(cwd, value), value, None if dry_run else run_id)
+            ctx.call_on_close(lock.release)
+            cwd, sha = prepare_pr_worktree(cwd, value, lock)
+            pr_worktree = _PrWorktree(number=value, sha=sha)
+            typer.echo(f"aeview: reviewing PR #{value} from worktree {cwd}", err=True)
         patch_text = _read_patch(value) if stype == "patch" else None
         plan = _plan_run(
             names,
@@ -223,9 +256,14 @@ def run(
             patch_text,
             settings,
             # Capture PR identity + head SHA on every real `--scope pr` run (not dry-run) so
-            # `aeview post-comments` can publish a historic run if the PR hasn't moved.
+            # `aeview post-comments` can publish a historic run if the PR hasn't moved, and a
+            # --worktree run can check it against the checked-out commit.
             capture_head=not dry_run,
         )
+        if pr_worktree:
+            plan.worktree = True
+            if not dry_run:
+                _require_worktree_head(pr_worktree.number, pr_worktree.sha, plan.bundle.head_sha)
         # Resolve (and require an open) PR before the fan-out, so --post-comments fails fast instead
         # of spending a whole panel only to find nowhere to post.
         pr_target = resolve_pr_target(cwd, value) if post_comments else None
@@ -237,8 +275,8 @@ def run(
         typer.echo(_render_dry_run(plan, pr_target))
         raise typer.Exit(EXIT_APPROVE)
 
-    if plan.notice:
-        typer.echo(f"aeview: {plan.notice}", err=True)
+    if notice := plan.notice or push_notice:
+        typer.echo(f"aeview: {notice}", err=True)
     if plan.ignored:  # surface what .aeviewignore dropped — never silently
         typer.echo(f"aeview: excluded {len(plan.ignored)} file(s) via .aeviewignore", err=True)
     if plan.auto_activated:  # surface which reviewers the changed paths pulled in — never silently
@@ -251,7 +289,6 @@ def run(
     if pr_target is not None:
         _sweep_stale_progress(pr_target, cwd)  # before prune: a pruned run's comment id is lost
     prune_runs(settings.retention)  # keep ~/.aeview/runs bounded — only ever on a real `run`
-    run_id = new_run_id()
     pr_post: PrPost | None = None
     progress: ProgressComment | None = None
     if pr_target is not None:
@@ -333,6 +370,40 @@ def _validate_post_comments(post_comments: bool, stype: str) -> None:
             f"--post-comments only works with --scope pr, but the scope is '{stype}'. "
             "Re-run with --scope pr to post the panel's review to that PR on GitHub, "
             "or drop --post-comments."
+        )
+
+
+@dataclass(slots=True)
+class _PrWorktree:
+    """The PR a `--worktree` run checked out, and the commit its worktree is on."""
+
+    number: str
+    sha: str
+
+
+def _worktree_pr_number(stype: str, value: str | None) -> str:
+    if stype != "pr" or not value or not (value.isascii() and value.isdecimal()):
+        raise ScopeError(
+            "--worktree needs an explicit PR number: --scope pr:<n>. "
+            "Drop --worktree to review from the current checkout."
+        )
+    return str(int(value))  # one PR, one worktree: pr:007 is pr:7
+
+
+def _require_worktree_head(number: str, worktree_sha: str, diff_sha: str | None) -> None:
+    """Refuse a worktree run unless the diff is pinned to the commit the worktree checked out, so
+    reviewers never read files from a different commit than the diff under review."""
+    if diff_sha is None:
+        # Unpinned: gh failed to read the head, or a push landed while the diff was fetched.
+        raise ScopeError(
+            f"couldn't confirm PR #{number}'s head with gh while fetching its diff (a push may "
+            "have just landed, or check `gh auth status`); re-run"
+        )
+    if diff_sha != worktree_sha:
+        raise ScopeError(
+            f"PR #{number}'s head on GitHub ({diff_sha[:12]}) isn't the commit fetched from origin "
+            f"({worktree_sha[:12]}). Either it was just pushed to (re-run), or origin isn't the "
+            "repo gh reviews the PR on, e.g. origin is your fork (drop --worktree)"
         )
 
 
@@ -509,6 +580,7 @@ class _Plan:
     # same file a real run freezes.
     dedup: _PlannedDedup | None
     notice: str | None = None  # the scope's heads-up about what was (not) reviewed
+    worktree: bool = False  # planned inside aeview's own PR worktree (`run --worktree`)
 
 
 def _plan_run(
@@ -643,6 +715,7 @@ async def _execute(
             reviewers=plan.names,
             scope=plan.bundle.scope,
             post_comments=pr_post is not None,
+            worktree=plan.worktree,
         ),
         roster=plan.roster,
         dedup=plan.dedup.plan if plan.dedup is not None else None,
@@ -1013,10 +1086,13 @@ def resume(
                 except OSError, ValueError:
                     continue
 
+            cwd = manifest.cwd or Path.cwd()
+            # Before taking ownership, so a busy worktree leaves the run untouched.
+            lock = _resume_worktree_lock(rid, manifest) if pending else None
+
             # Take ownership: mark running under this process so liveness tracks it; clear the
             # old finish. Drop the stale report so a crash mid-resume can't leave
             # `result`/`status --wait` returning the old run's verdict.
-            cwd = manifest.cwd or Path.cwd()
             store.clear_report()
             manifest.overall = "running"
             manifest.finished_at = None
@@ -1056,7 +1132,40 @@ def resume(
     except BaseException as exc:
         _abandon_progress(progress, exc)
         raise
+    finally:
+        if lock is not None:
+            lock.release()
     _emit_report(report, json_out)
+
+
+def _resume_worktree_lock(rid: str, manifest: RunManifest) -> WorktreeLock | None:
+    """A `--worktree` run's resume re-runs reviewers in the shared PR worktree, so it takes the same
+    lock, then moves the worktree back to the reviewed commit (a later run of the PR may have moved
+    it), so the frozen diff is reviewed against the files it was taken from."""
+    if not manifest.invocation.worktree:
+        return None  # never reset a tree the run didn't get from `--worktree`
+    wt, pr = manifest.cwd, manifest.pr
+    # A --worktree run always records both (it refuses to start unpinned); fail closed rather than
+    # re-run reviewers against a tree we can't put back on the reviewed commit.
+    if wt is None or not wt.is_dir() or pr is None or pr.head_sha is None:
+        typer.echo(
+            f"aeview: cannot resume run '{rid}': its PR worktree or reviewed commit is gone; "
+            "start a new review with `aeview run --scope pr:<n> --worktree`",
+            err=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
+    try:
+        lock = acquire_lock(wt, str(pr.target.number), rid)
+    except WorktreeBusyError as exc:
+        typer.echo(f"aeview: {exc}", err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+    try:
+        repin_worktree(wt, str(pr.target.number), pr.head_sha, lock)
+    except ScopeError as exc:
+        lock.release()
+        typer.echo(f"aeview: cannot resume run '{rid}': {exc}", err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+    return lock
 
 
 def _abandon_progress(progress: ProgressComment | None, exc: BaseException) -> None:

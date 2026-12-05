@@ -33,8 +33,8 @@ straight through to `aeview run`.
 If the user is reviewing a PR, handle checkout **before** running. It's **optional**: `--scope
 pr:<n>` gets the diff via `gh`, but the reviewers read the working tree, so checking the PR out lets
 them read its real files. Read [the PR-checkout reference](references/pr-checkout.md) and follow it — it offers new-worktree
-(recommended) / current / **none** (diff-only, if the user doesn't want a checkout). Then run the
-review (step 3) from the chosen location with `--scope pr:<n>`.
+(recommended, via `--worktree`) / current / **none** (diff-only, if the user doesn't want a
+checkout). Then run the review (step 3) with `--scope pr:<n>`, plus `--worktree` for a new worktree.
 
 ## 3. Run the review (prefer the background)
 
