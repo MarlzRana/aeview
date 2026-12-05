@@ -72,7 +72,14 @@ reads the manifest (liveness-adjusted) and renders progress; `--wait` polls to t
 | `report.py` | Exit-code contract, `run_gate_dict` (the gate shape), `render_human`. No I/O. |
 | `runstore.py` | On-disk run layout, atomic `tmp→os.replace` writes, run enumeration, prune/retention, pid/crash reconciliation. |
 | `schema.py` | All canonical Pydantic models (snake_case, `extra="forbid"`) + JSON-schema helpers (`make_strict_schema`). |
-| `doctor.py` | `aeview doctor` preflight (reviewers, harness SDK/binary/auth, `gh`). |
+| `doctor.py` | `aeview doctor` preflight (reviewers, harness SDK/binary/auth, reviewer locks, `gh`). |
+| `sources.py` | `aeview add` source grammar → `ParsedSource` (github/git/local, ref, subpath, `@reviewer`). Pure. |
+| `fetch.py` | `ls-remote` ref→commit + depth-1 fetch-by-SHA checkout (hardened, non-interactive git). |
+| `catalog.py` | Anchored-shallow reviewer discovery inside a source (root `REVIEWER.md`, else `.aeview/reviewers/*`, `reviewers/*`, `*`). |
+| `contenthash.py` | The installed-reviewer hash (README spec) + `override-harnesses:`/`name:` frontmatter text-span ops. |
+| `lockfile.py` | Install `Scope`s (project = cwd, global = home) and `reviewers-lock.json` read/write/flock. |
+| `installer.py` | add/check/update/restore/remove logic: materialize, atomic dir-swap, crash sweep. No printing. |
+| `installui.py` | rich tables/prompts for those commands; renders source-controlled text as untrusted. |
 | `process.py` | Subprocess helpers (`run_sync`/`run_async`, `TIMED_OUT=124`). |
 | `harness/base.py` | The `Adapter` Protocol, `AdapterError(transient)`, `SchemaSupport`, `get_adapter` registry. |
 | `harness/{claude_code,codex,copilot,pi}.py` | The four adapters (see Harnesses). |
