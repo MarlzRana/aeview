@@ -149,6 +149,12 @@ def test_refuses_a_same_named_dir_from_another_repo(aeview_home, pr_repo, tmp_pa
         prepare_pr_worktree(pr_repo, "7")
 
 
+def test_refuses_a_plain_dir_at_the_worktree_path(aeview_home, pr_repo):
+    (worktrees_dir() / "repo-pr-7").mkdir(parents=True)
+    with pytest.raises(ScopeError, match="isn't a worktree of"):
+        prepare_pr_worktree(pr_repo, "7")
+
+
 def test_outside_a_repo_errors(aeview_home, tmp_path):
     with pytest.raises(ScopeError, match="inside a git repository"):
         prepare_pr_worktree(tmp_path, "7")
