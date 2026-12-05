@@ -8,7 +8,8 @@ checkout. One worktree per (repo, PR), reused and refreshed on every run, never 
 Runs of the same PR share that one tree, so a run holds a lease on it (`<worktree>.lock`, beside
 the tree so reviewers never see it and `git clean` never touches it) from before the refresh until
 it exits: another run can't move the tree under it. The holder renews the lease on a heartbeat; a
-lease that has expired (a hung or suspended holder) or whose holder process is gone is free.
+lease that has expired (a hung or suspended holder) or whose holder process is gone is free. A run
+that finds its lease taken over that way fails instead of saving or posting its review.
 """
 
 from __future__ import annotations
@@ -55,7 +56,9 @@ _SAFE_GIT = (
     "-c",
     "core.sparseCheckoutCone=false",
 )
-LEASE_TTL_SECONDS = 60.0
+# Generous on purpose: a killed holder is taken over at once (its pid is gone), so expiry only
+# bounds how long a hung-but-alive holder can block the PR; the heartbeat renews well within it.
+LEASE_TTL_SECONDS = 600.0
 _ACQUIRE_TRIES = 4  # x 50 ms: rides out a renewal, not a checkout
 
 
@@ -167,6 +170,15 @@ class WorktreeLease:
             yield
             self.holder.head_sha = head_sha
             self._extend(fh)
+
+    def still_held(self) -> bool:
+        """Whether the lease is still ours now (read under the flock, not just the heartbeat's last
+        word): a stalled run checks this before saving or posting what its reviewers found."""
+        with _locked(self.path) as fh:
+            if not self.lost and self._is_ours(_read(fh)):
+                return True
+        self._lose()
+        return False
 
     def release(self) -> None:
         self._stop.set()

@@ -177,8 +177,10 @@ disabled for the checkout (LFS files stay pointer files).
 - **A run leases the worktree** from before the refresh until it exits, in `<repo>-pr-<n>.lock` next
   to it (outside the tree, so reviewers never see it). A second run of the same PR stops with an
   error naming the run that holds it, rather than moving the tree under that run. The holder renews
-  the lease as it runs; once it expires (a hung or suspended run) or its process is gone, the next
-  run takes it over.
+  the 10-minute lease as it runs. If its process is gone (e.g. killed), the next run takes the
+  lease over at once; if it's alive but hung past expiry, the next run can take it over then. A run
+  whose lease was taken over that way fails (exit `2`) without saving or posting its review, since
+  its reviewers may have read the other run's files.
 - **`aeview resume`** of a `--worktree` run takes the same lease and moves the worktree back to the
   commit that run reviewed, so a later run of the PR can't change what the resumed reviewers read.
 

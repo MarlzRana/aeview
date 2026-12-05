@@ -241,9 +241,9 @@ def run(
             # Held from before the refresh until exit, so another run can't move the tree under us;
             # the context's teardown runs on every exit path, typer.Exit and errors included.
             lease = acquire_lease(pr_worktree_path(cwd, value), value, None if dry_run else run_id)
-            ctx.call_on_close(lambda: _release_lease(lease))
+            ctx.call_on_close(lease.release)
             cwd, sha = prepare_pr_worktree(cwd, value, lease)
-            pr_worktree = _PrWorktree(number=value, sha=sha)
+            pr_worktree = _PrWorktree(number=value, sha=sha, lease=lease)
             typer.echo(f"aeview: reviewing PR #{value} from worktree {cwd}", err=True)
         patch_text = _read_patch(value) if stype == "patch" else None
         plan = _plan_run(
@@ -261,7 +261,7 @@ def run(
             capture_head=not dry_run,
         )
         if pr_worktree:
-            plan.worktree = True
+            plan.lease = pr_worktree.lease
             if not dry_run:
                 _require_worktree_head(pr_worktree.number, pr_worktree.sha, plan.bundle.head_sha)
         # Resolve (and require an open) PR before the fan-out, so --post-comments fails fast instead
@@ -375,20 +375,11 @@ def _validate_post_comments(post_comments: bool, stype: str) -> None:
 
 @dataclass(slots=True)
 class _PrWorktree:
-    """The PR a `--worktree` run checked out, and the commit its worktree is on."""
+    """The PR a `--worktree` run checked out, the commit its worktree is on, and its lease."""
 
     number: str
     sha: str
-
-
-def _release_lease(lease: WorktreeLease) -> None:
-    lease.release()
-    if lease.lost:
-        typer.echo(
-            "aeview: warning: this run stalled past its worktree lease and another run took the "
-            "worktree over, so its reviewers may have read files from a different commit",
-            err=True,
-        )
+    lease: WorktreeLease
 
 
 def _worktree_pr_number(stype: str, value: str | None) -> str:
@@ -590,7 +581,8 @@ class _Plan:
     # same file a real run freezes.
     dedup: _PlannedDedup | None
     notice: str | None = None  # the scope's heads-up about what was (not) reviewed
-    worktree: bool = False  # planned inside aeview's own PR worktree (`run --worktree`)
+    # `run --worktree`: the lease on aeview's own PR worktree the run was planned in (and runs in)
+    lease: WorktreeLease | None = None
 
 
 def _plan_run(
@@ -725,7 +717,7 @@ async def _execute(
             reviewers=plan.names,
             scope=plan.bundle.scope,
             post_comments=pr_post is not None,
-            worktree=plan.worktree,
+            worktree=plan.lease is not None,
         ),
         roster=plan.roster,
         dedup=plan.dedup.plan if plan.dedup is not None else None,
@@ -759,6 +751,7 @@ async def _execute(
         settings.review_timeout_seconds,
         settings.override_harness_binaries,
         progress,
+        plan.lease,
     )
     return report
 
@@ -787,6 +780,7 @@ async def _run_reviews_and_merge(
     timeout: float | None,
     override_harness_binaries: dict[str, str],
     progress: ProgressComment | None = None,
+    lease: WorktreeLease | None = None,
 ) -> Report:
     """Run the given roster entries (fresh run = all; resume = the non-done subset), then merge
     *all* on-disk reviews. The shared core of `run` and `resume`: it reads the persisted prompts +
@@ -829,6 +823,8 @@ async def _run_reviews_and_merge(
         dedup_prompt,
         dedup_prompt_source,
     )
+    if lease is not None and not lease.still_held():
+        _fail_lost_lease(store, manifest, progress)
     store.write_report(report)
     if progress is not None:
         await progress.drain()  # no in-flight edit may land after the comment is deleted
@@ -837,6 +833,24 @@ async def _run_reviews_and_merge(
     _finish_pr_post(store, manifest, report, progress)
     _mark_terminal(store, manifest, report)
     return report
+
+
+def _fail_lost_lease(
+    store: RunStore, manifest: RunManifest, progress: ProgressComment | None
+) -> NoReturn:
+    """The worktree lease lapsed mid-run (the process stalled past it) and another run took the tree
+    over, so the reviewers may have read another commit's files: save and post nothing."""
+    note = "its worktree was taken over by another run mid-review; re-run it"
+    if progress is not None:
+        progress.finish("failed", f"This run stopped: {note}.")
+    manifest.overall, manifest.finished_at = "failed", now_iso()
+    store.write_manifest(manifest)
+    typer.echo(
+        f"aeview: run '{store.run_id}' stalled past its worktree lease and {note}; its reviewers "
+        "may have read files from a different commit, so no report was saved or posted",
+        err=True,
+    )
+    raise typer.Exit(EXIT_ERROR)
 
 
 def _mark_terminal(store: RunStore, manifest: RunManifest, report: Report) -> None:
@@ -1137,6 +1151,7 @@ def resume(
                 settings.review_timeout_seconds,
                 settings.override_harness_binaries,
                 progress,
+                lease,
             )
         )
     except BaseException as exc:
@@ -1144,7 +1159,7 @@ def resume(
         raise
     finally:
         if lease is not None:
-            _release_lease(lease)
+            lease.release()
     _emit_report(report, json_out)
 
 
@@ -1172,7 +1187,7 @@ def _resume_worktree_lease(rid: str, manifest: RunManifest) -> WorktreeLease | N
     try:
         repin_worktree(wt, str(pr.target.number), pr.head_sha, lease)
     except ScopeError as exc:
-        _release_lease(lease)
+        lease.release()
         typer.echo(f"aeview: cannot resume run '{rid}': {exc}", err=True)
         raise typer.Exit(EXIT_ERROR) from exc
     return lease

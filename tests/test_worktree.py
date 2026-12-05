@@ -632,13 +632,36 @@ def test_release_racing_the_heartbeat_isnt_reported_as_lost(aeview_home, monkeyp
         assert not lease.lost
 
 
-def test_a_lost_lease_warns_that_reviewers_may_have_read_another_commit(aeview_home, capsys):
-    from aeview.cli import _release_lease
+def test_a_run_whose_lease_was_taken_over_fails_without_saving_or_posting(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # The run stalls past its lease mid-review and another run takes the worktree over: its findings
+    # may be about the other run's files, so it must not save a report or post a review.
+    from aeview.harness import claude_code
 
-    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
-    lease.lost = True
-    _release_lease(lease)
-    assert "may have read files from a different commit" in capsys.readouterr().err
+    real_query = claude_code.query
+
+    def query(*, prompt, options, transport=None):
+        plant_lease(pid=os.getppid(), expires_in=600)  # the takeover, while reviewers run
+        return real_query(prompt=prompt, options=options, transport=transport)
+
+    monkeypatch.setattr(claude_code, "query", query)
+    gh_log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(gh_log))
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
+    monkeypatch.chdir(pr_repo)
+    result = run_worktree("--post-comments")
+    assert result.exit_code == 2, result.output
+    assert "stalled past its worktree lease" in result.stderr
+    assert "no report was saved or posted" in result.stderr
+    [run_dir] = runs_dir().iterdir()
+    store = RunStore(run_dir.name)
+    assert store.read_manifest().overall == "failed"
+    assert not (run_dir / "report.json").exists()
+    posts = [json.loads(line) for line in gh_log.read_text().splitlines()]
+    assert not any(p["endpoint"].endswith("/reviews") for p in posts)  # only the progress comment
+    # The new holder's lease is left alone.
+    assert WorktreeLeaseHolder.model_validate_json(lock_path().read_text()).token == "someone-else"
 
 
 def _worktree_run_with_a_failed_review(pr_repo, monkeypatch) -> RunStore:
