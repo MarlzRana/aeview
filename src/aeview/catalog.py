@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Settings
-from .contenthash import strip_override
+from .contenthash import FrontmatterLayoutError, check_rewritable
 from .resolve import (
     RESERVED_REVIEWER_NAMES,
     REVIEWER_FILE,
@@ -65,8 +65,8 @@ def _load(path: Path, name: str, settings: Settings) -> tuple[Reviewer | None, s
         reviewer = load_reviewer(path, name, settings)
         # Install rewrites the frontmatter as text (drop upstream's override, --rename); reject a
         # layout that can't be rewritten safely now rather than mangling it at install time.
-        strip_override((path / REVIEWER_FILE).read_text(encoding="utf-8"))
-    except (ResolveError, OSError, ValueError) as exc:  # ValueError: an unsafe layout
+        check_rewritable((path / REVIEWER_FILE).read_text(encoding="utf-8"))
+    except (ResolveError, FrontmatterLayoutError, OSError, UnicodeDecodeError) as exc:
         return None, str(exc)
     return reviewer, None
 
@@ -82,7 +82,11 @@ def discover(root: Path, subpath: str | None, settings: Settings) -> Catalog:
     catalog = Catalog(candidates=[])
     if (base / REVIEWER_FILE).is_file():
         # Pointing straight at one reviewer: its dir name is incidental (a temp checkout, a repo
-        # name), so the install name is the frontmatter name.
+        # name), so the install name is the frontmatter name. Contain it *before* reading it — a
+        # source can ship `REVIEWER.md -> /etc/passwd`.
+        if not (base / REVIEWER_FILE).resolve().is_relative_to(real_root):
+            catalog.warnings.append(f"skipped {_rel(base, root)}: it links outside the source")
+            return catalog
         try:
             name = parse_reviewer(base / REVIEWER_FILE)[0].name
         except ResolveError as exc:

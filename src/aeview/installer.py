@@ -32,9 +32,16 @@ from .contenthash import (
     splice_override,
 )
 from .fetch import FetchError, checkout, resolve_remote
-from .lockfile import LockError, Scope, local_path_from_lock, local_url_for_lock, read_lock
+from .lockfile import (
+    LockError,
+    Scope,
+    local_path_from_lock,
+    local_url_for_lock,
+    read_lock,
+    scope_for,
+)
 from .resolve import SAFE_REVIEWER_NAME, ResolveError, load_reviewer
-from .schema import ReviewerLock, ReviewerLockEntry
+from .schema import LockSourceType, ReviewerLock, ReviewerLockEntry
 from .sources import ParsedSource
 
 MAX_REVIEWER_BYTES = 2 * 1024 * 1024
@@ -116,30 +123,52 @@ def _stage(scope: Scope, name: str) -> Path:
 
 
 def _swap_in(scope: Scope, name: str, staged: Path) -> None:
+    """Move `staged` into place, keeping the replaced dir aside as `.name.old-*` until `sweep`
+    runs after the lock write — so a crash between the swap and that write can roll back."""
     target = _target(scope, name)
-    old = scope.reviewers_dir / f".{name}.old-{uuid.uuid4().hex[:8]}"
     if target.exists():
-        os.replace(target, old)
+        os.replace(target, scope.reviewers_dir / f".{name}.old-{uuid.uuid4().hex[:8]}")
     os.replace(staged, target)
-    shutil.rmtree(old, ignore_errors=True)
 
 
-def sweep(scope: Scope) -> None:
-    """Finish what a crashed mutation left: drop staging dirs, and restore a swapped-aside old dir
-    whose replacement never landed (otherwise drop it)."""
+def _hash_or_none(path: Path) -> str | None:
+    try:
+        return hash_reviewer_dir(path)
+    except ReviewerFilesError, ValueError:
+        return None
+
+
+def sweep(scope: Scope, lock: ReviewerLock) -> None:
+    """Settle what an earlier (or this) mutation left behind, against the lock as written: drop
+    staging dirs; for each swapped-aside old dir, roll it back when it — not the dir in its place —
+    is what the lock records (the lock write never landed), and otherwise discard it. Run it
+    before a mutation (crash recovery) and after its last lock write (cleanup)."""
     if not scope.reviewers_dir.is_dir():
         return
-    for child in scope.reviewers_dir.iterdir():
+    for child in sorted(scope.reviewers_dir.iterdir()):
         if not child.name.startswith("."):
             continue
         if ".tmp-" in child.name:
             shutil.rmtree(child, ignore_errors=True)
-        elif ".old-" in child.name:
-            target = scope.reviewers_dir / child.name[1:].split(".old-")[0]
+            continue
+        if ".old-" not in child.name:
+            continue
+        name = child.name[1:].split(".old-")[0]
+        target = scope.reviewers_dir / name
+        entry = lock.reviewers.get(name)
+        rollback = not target.exists() or (
+            entry is not None
+            and _hash_or_none(target) != entry.hash
+            and _hash_or_none(child) == entry.hash
+        )
+        if rollback:
             if target.exists():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                os.replace(child, target)
+                aside = scope.reviewers_dir / f".{name}.tmp-{uuid.uuid4().hex[:8]}"
+                os.replace(target, aside)
+                shutil.rmtree(aside, ignore_errors=True)
+            os.replace(child, target)
+        else:
+            shutil.rmtree(child, ignore_errors=True)
 
 
 def _install_from(
@@ -171,8 +200,10 @@ def _upstream_hash(src: Path, root: Path, name: str, source_name: str) -> str:
 
 def local_state(scope: Scope, name: str, entry: ReviewerLockEntry) -> LocalState:
     path = _target(scope, name)
-    if not (path / REVIEWER_FILE).is_file():
+    if not path.exists():
         return "missing"
+    if not (path / REVIEWER_FILE).is_file():
+        return "modified"  # other files may hold edits; replacing the dir needs --force
     try:
         return "ok" if hash_reviewer_dir(path) == entry.hash else "modified"
     except ReviewerFilesError, ValueError:
@@ -187,8 +218,7 @@ class InstallInfo(NamedTuple):
 def install_info(reviewer_dir: Path) -> InstallInfo | None:
     """The lock entry + local state for a walk-up reviewer dir (`<root>/.aeview/reviewers/<name>`),
     or None when it isn't installed by aeview (or its lock is unreadable — doctor reports that)."""
-    root = reviewer_dir.parents[2]
-    scope = Scope("global" if root == Path.home().resolve() else "project", root)
+    scope = scope_for("project", reviewer_dir.parents[2])  # maps a home root to global
     try:
         entry = read_lock(scope).reviewers.get(reviewer_dir.name)
     except LockError:
@@ -304,6 +334,17 @@ class EntryStatus:
     def needs_attention(self) -> bool:
         return self.local != "ok" or self.upstream != "current" or self.apply_error is not None
 
+    @property
+    def detail(self) -> str | None:
+        """The one message worth showing: why the apply failed, else why upstream couldn't be
+        compared."""
+        return self.apply_error or self.upstream_error
+
+    @property
+    def failed(self) -> bool:
+        """`update` couldn't do what it was asked for this reviewer."""
+        return self.apply_error is not None or self.upstream in ("unreachable", "invalid", "gone")
+
 
 def select_entries(lock: ReviewerLock, names: list[str] | None) -> list[str]:
     if not names:
@@ -323,7 +364,7 @@ def inspected(scope: Scope, lock: ReviewerLock, names: list[str]) -> Iterator[li
     statuses = [
         EntryStatus(n, lock.reviewers[n], local_state(scope, n, lock.reviewers[n])) for n in names
     ]
-    groups: dict[tuple[str, str, str | None], list[EntryStatus]] = {}
+    groups: dict[tuple[LockSourceType, str, str | None], list[EntryStatus]] = {}
     for st in statuses:
         groups.setdefault((st.entry.source_type, st.entry.url, st.entry.ref), []).append(st)
     with ExitStack() as stack:
@@ -344,12 +385,20 @@ def inspected(scope: Scope, lock: ReviewerLock, names: list[str]) -> Iterator[li
         yield statuses
 
 
+def _reviewer_src(root: Path, relpath: str) -> Path | None:
+    """The reviewer dir at `relpath` in a source, or None when it's gone or escapes the source."""
+    src = root / relpath
+    if not (src / REVIEWER_FILE).is_file() or not src.resolve().is_relative_to(root.resolve()):
+        return None
+    return src
+
+
 def _assess(group: list[EntryStatus], root: Path, commit: str | None) -> None:
     for st in group:
         if commit is not None and st.entry.commit == commit:
             continue
-        src = root / st.entry.path
-        if not (src / REVIEWER_FILE).is_file() or not src.resolve().is_relative_to(root.resolve()):
+        src = _reviewer_src(root, st.entry.path)
+        if src is None:
             st.upstream = "gone"
             continue
         st.new_commit = commit
@@ -394,7 +443,7 @@ def apply_update(
 @dataclass(slots=True)
 class RestoreResult:
     name: str
-    action: Literal["kept", "restored", "error"]
+    action: Literal["kept", "restored"] | None  # None = failed, see `error`
     error: str | None = None
 
 
@@ -404,13 +453,13 @@ def restore(
     """Bring every locked reviewer back to exactly what the lock records: fetch at the locked
     commit and require the locked hash. Never writes the lock (so it's inherently frozen)."""
     results: dict[str, RestoreResult] = {}
-    todo: dict[tuple[str, str, str | None], list[str]] = {}
+    todo: dict[tuple[LockSourceType, str, str | None], list[str]] = {}
     for name, entry in sorted(lock.reviewers.items()):
         state = local_state(scope, name, entry)
         if state == "ok":
             results[name] = RestoreResult(name, "kept")
         elif state == "modified" and not force:
-            results[name] = RestoreResult(name, "error", _modified_msg(name))
+            results[name] = RestoreResult(name, None, _modified_msg(name))
         else:
             todo.setdefault((entry.source_type, entry.url, entry.commit), []).append(name)
 
@@ -422,12 +471,14 @@ def restore(
                     results[name] = _restore_one(scope, entry, name, root, settings)
         except (FetchError, InstallError) as exc:
             for name in names:
-                results[name] = RestoreResult(name, "error", str(exc))
+                results[name] = RestoreResult(name, None, str(exc))
     return [results[n] for n in sorted(results)]
 
 
 @contextmanager
-def _locked_tree(scope: Scope, source_type: str, url: str, commit: str | None) -> Iterator[Path]:
+def _locked_tree(
+    scope: Scope, source_type: LockSourceType, url: str, commit: str | None
+) -> Iterator[Path]:
     if source_type == "local":
         path = local_path_from_lock(url, scope)
         if not path.is_dir():
@@ -443,20 +494,18 @@ def _locked_tree(scope: Scope, source_type: str, url: str, commit: str | None) -
 def _restore_one(
     scope: Scope, entry: ReviewerLockEntry, name: str, root: Path, settings: Settings
 ) -> RestoreResult:
-    src = root / entry.path
+    src = _reviewer_src(root, entry.path)
     source_name = entry.source_name or name
-    if not (src / REVIEWER_FILE).is_file() or not src.resolve().is_relative_to(root.resolve()):
-        return RestoreResult(
-            name, "error", f"{entry.path} is not in the source at the locked commit"
-        )
+    if src is None:
+        return RestoreResult(name, None, f"{entry.path} is not in the source at the locked commit")
     try:
         if _upstream_hash(src, root, name, source_name) != entry.hash:
             return RestoreResult(
-                name, "error", "source content doesn't match the lock hash (run `aeview update`)"
+                name, None, "source content doesn't match the lock hash (run `aeview update`)"
             )
         _install_from(scope, src, root, name, source_name, settings)
     except INSTALL_ERRORS as exc:
-        return RestoreResult(name, "error", str(exc))
+        return RestoreResult(name, None, str(exc))
     return RestoreResult(name, "restored")
 
 
@@ -471,7 +520,7 @@ class RemovePlan:
 
 def plan_remove(scope: Scope, lock: ReviewerLock, names: list[str]) -> RemovePlan:
     plan = RemovePlan()
-    for name in names:
+    for name in dict.fromkeys(names):
         if name in lock.reviewers:
             plan.names.append(name)
         elif SAFE_REVIEWER_NAME.fullmatch(name) and _target(scope, name).exists():

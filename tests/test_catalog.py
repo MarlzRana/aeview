@@ -83,3 +83,20 @@ def test_bad_subpaths(tmp_path):
     (tmp_path / "src" / "up").symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(CatalogError, match="escapes"):
         discover(tmp_path / "src", "up", _SETTINGS)
+
+
+def test_root_reviewer_md_symlink_out_of_the_source_is_not_read(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    secret = tmp_path / "secret.md"
+    secret.write_text("---\nname: leaked\n---\nTOP SECRET\n")
+    (src / "REVIEWER.md").symlink_to(secret)
+    cat = discover(src, None, _SETTINGS)
+    assert cat.candidates == []
+    assert "links outside the source" in cat.warnings[0]
+
+
+def test_merge_key_override_makes_a_reviewer_invalid(tmp_path):
+    _rev(tmp_path / "sneaky", extra="<<: {override-harnesses: [{harness: codex, model: m}]}\n")
+    cat = discover(tmp_path, None, _SETTINGS)
+    assert cat.valid == [] and "indirectly" in (cat.candidates[0].error or "")

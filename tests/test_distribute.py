@@ -387,7 +387,7 @@ def test_doctor_reports_lock_state(upstream, project):
     assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
     checks = {c.name: c for c in run_doctor(project, Settings()).checks}
     assert checks["lock:project"].status == "ok"
-    _installed(project, "perf").unlink()
+    shutil.rmtree(_installed(project, "perf").parent)
     checks = {c.name: c for c in run_doctor(project, Settings()).checks}
     assert (
         checks["lock:project"].status == "warn"
@@ -428,7 +428,7 @@ def test_install_refuses_content_that_does_not_match_the_lock_hash(upstream, pro
     data = json.loads(lock_path.read_text())
     data["reviewers"]["perf"]["hash"] = "sha256:" + "0" * 64
     lock_path.write_text(json.dumps(data))
-    _installed(project, "perf").unlink()
+    shutil.rmtree(_installed(project, "perf").parent)
     res = _run("install")
     assert res.exit_code == 2 and "doesn't match the lock hash" in res.output
     assert not _installed(project, "perf").exists()
@@ -544,3 +544,125 @@ def test_rendering_strips_control_characters_from_source_text(upstream, project)
     res = _run("add", upstream.url, "--list")
     assert "\x1b[31m" not in res.output and "\x07" not in res.output
     assert "a[31mbc" in res.output
+
+
+# --- cycle-2 review fixes -----------------------------------------------------------------------
+
+
+def test_deleted_reviewer_md_with_edited_files_is_modified_not_missing(upstream, project):
+    upstream.write("reviewers/perf/notes.md", "upstream notes")
+    upstream.commit()
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    reviewer = _installed(project, "perf").parent
+    (reviewer / "notes.md").write_text("MY NOTES")
+    _installed(project, "perf").unlink()
+    res = _run("install")
+    assert res.exit_code == 2 and "has local edits" in res.output
+    assert (reviewer / "notes.md").read_text() == "MY NOTES"
+
+
+def test_remove_tolerates_repeated_names(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    res = _run("remove", "perf", "perf", "-p", "-y")
+    assert res.exit_code == 0, res.output
+    assert res.output.count("removed perf") == 1
+    assert _lock(project)["reviewers"] == {}
+
+
+def test_update_fails_when_upstream_is_gone_or_invalid(upstream, project, monkeypatch):
+    from aeview import installer
+
+    assert _run("add", upstream.url, "--all", "-p", "-y").exit_code == 0
+    shutil.rmtree(upstream.path / "reviewers" / "perf")
+    upstream.reviewer("sec", body="BIGGER", extra="harnesses: [{harness: codex, model: gpt}]\n")
+    upstream.commit()
+    monkeypatch.setattr(installer, "MAX_REVIEWER_BYTES", 10)
+    res = _run("update", "-p", "-y")
+    assert res.exit_code == 2
+    assert "gone upstream" in res.output and "invalid upstream" in res.output
+
+
+def test_crash_between_swap_and_lock_write_rolls_back(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    reviewers = project / ".aeview" / "reviewers"
+    # The state a SIGKILL leaves after the swap but before the lock write: new files in place,
+    # the locked content swapped aside, the lock still on the old hash.
+    shutil.copytree(reviewers / "perf", reviewers / ".perf.old-dead")
+    _installed(project, "perf").write_text(_md("perf", body="HALF-APPLIED"))
+    assert _run("check", "-p").exit_code == 1  # read-only: no recovery yet
+    assert _run("update", "-p", "-y").exit_code == 0
+    assert "HALF-APPLIED" not in _installed(project, "perf").read_text()
+    assert sorted(p.name for p in reviewers.iterdir()) == ["perf"]
+    assert _run("check", "-p").exit_code == 0
+
+
+def test_forced_overwrite_discards_the_old_dir_after_the_lock_write(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    _installed(project, "perf").write_text(_md("perf", body="EDIT"))
+    upstream.reviewer("perf", body="UPSTREAM")
+    upstream.commit()
+    assert _run("update", "-p", "-y", "--force").exit_code == 0
+    reviewers = project / ".aeview" / "reviewers"
+    assert sorted(p.name for p in reviewers.iterdir()) == ["perf"]
+    assert "UPSTREAM" in _installed(project, "perf").read_text()
+
+
+def test_bare_check_covers_both_scopes(upstream, project, aeview_home):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    assert _run("add", f"{upstream.url}@sec", "-g", "-y").exit_code == 0
+    (aeview_home / "reviewers" / "sec" / "REVIEWER.md").write_text(_md("sec", body="EDIT"))
+    res = _run("check", "--json")
+    assert res.exit_code == 1
+    rows = {(r["scope"], r["name"]): r["status"] for r in json.loads(res.output)}
+    assert rows == {("project", "perf"): "up-to-date", ("global", "sec"): "modified"}
+
+
+def test_update_only_the_named_reviewers(upstream, project):
+    assert _run("add", upstream.url, "--all", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="NEW PERF")
+    upstream.reviewer("sec", body="NEW SEC", extra="harnesses: [{harness: codex, model: gpt}]\n")
+    upstream.commit()
+    assert _run("update", "perf", "-p", "-y").exit_code == 0
+    assert "NEW PERF" in _installed(project, "perf").read_text()
+    assert "NEW SEC" not in _installed(project, "sec").read_text()
+    res = _run("update", "nope", "-p", "-y")
+    assert res.exit_code == 2 and "not installed by aeview here: nope" in res.output
+
+
+def test_same_source_add_refuses_local_edits(upstream, project):
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    _installed(project, "sec").write_text(_md("sec", body="EDIT"))
+    res = _run("add", f"{upstream.url}@sec", "-p", "-y")
+    assert res.exit_code == 2 and "has local edits" in res.output
+    assert "EDIT" in _installed(project, "sec").read_text()
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y", "--force").exit_code == 0
+    assert "EDIT" not in _installed(project, "sec").read_text()
+
+
+def test_modified_and_updatable_is_reported_as_both(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    _installed(project, "perf").write_text(_md("perf", body="EDIT"))
+    upstream.reviewer("perf", body="UPSTREAM")
+    upstream.commit()
+    res = _run("check", "-p", "--json")
+    assert json.loads(res.output)[0]["status"] == "modified + update available"
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (
+            "harnesses: [{harness: codex, model: up}]\n"
+            "override-harnesses: [{harness: codex, model: me}]\n",
+            "override-harnesses",
+        ),
+        ("harnesses: [{harness: codex, model: up}]\n", "harnesses"),
+        ("", "fallback"),
+    ],
+)
+def test_reviewer_detail_names_the_harness_source(project, extra, expected):
+    d = project / ".aeview" / "reviewers" / "rev"
+    d.mkdir(parents=True)
+    (d / "REVIEWER.md").write_text(_md("rev", extra=extra))
+    assert json.loads(_run("reviewers", "rev", "--json").output)["harness_source"] == expected
+    assert f"harnesses (from {expected}):" in _run("reviewers", "rev").output

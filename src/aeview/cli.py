@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -1302,13 +1303,19 @@ def _fail(message: str) -> NoReturn:
     raise typer.Exit(EXIT_ERROR)
 
 
-def _mutation_scope(project: bool, global_: bool, cwd: Path, verb: str) -> Scope:
-    """The one scope a mutating command acts on. No default: a flag, else (TTY) a prompt, else an
-    error — an agent never writes reviewers somewhere it didn't ask for."""
+def _flagged_scope(project: bool, global_: bool, cwd: Path) -> Scope | None:
     if project and global_:
         _fail("pass only one of -p/--project and -g/--global")
     if project or global_:
         return scope_for("global" if global_ else "project", cwd)
+    return None
+
+
+def _mutation_scope(project: bool, global_: bool, cwd: Path, verb: str) -> Scope:
+    """The one scope a mutating command acts on. No default: a flag, else (TTY) a prompt, else an
+    error — an agent never writes reviewers somewhere it didn't ask for."""
+    if (scope := _flagged_scope(project, global_, cwd)) is not None:
+        return scope
     if cwd.resolve() == Path.home().resolve():
         return scope_for("global", cwd)
     if not installui.interactive():
@@ -1317,10 +1324,8 @@ def _mutation_scope(project: bool, global_: bool, cwd: Path, verb: str) -> Scope
 
 
 def _query_scopes(project: bool, global_: bool, cwd: Path) -> list[Scope]:
-    if project and global_:
-        _fail("pass only one of -p/--project and -g/--global")
-    if project or global_:
-        return [scope_for("global" if global_ else "project", cwd)]
+    if (scope := _flagged_scope(project, global_, cwd)) is not None:
+        return [scope]
     project_scope, global_scope = scope_for("project", cwd), scope_for("global", cwd)
     return [global_scope] if project_scope == global_scope else [project_scope, global_scope]
 
@@ -1330,6 +1335,29 @@ def _read_lock(scope: Scope) -> ReviewerLock:
         return read_lock(scope)
     except LockError as exc:
         _fail(str(exc))
+
+
+@contextlib.contextmanager
+def _mutating(scope: Scope) -> Iterator[ReviewerLock]:
+    """Hold `scope` for one mutation: settle a crashed earlier one first, then — however this one
+    ends — settle its swapped-aside dirs against the lock as actually written."""
+    with locked(scope):
+        lock = _read_lock(scope)
+        installer.sweep(scope, lock)
+        try:
+            yield lock
+        finally:
+            with contextlib.suppress(LockError):
+                installer.sweep(scope, read_lock(scope))
+
+
+def _needs_confirm(yes: bool, verb: str) -> bool:
+    """Whether to show a confirm prompt: never with -y, and without a TTY -y is required."""
+    if yes:
+        return False
+    if not installui.interactive():
+        _fail(f"pass -y to {verb} without the confirmation prompt")
+    return True
 
 
 def _select_candidates(
@@ -1439,18 +1467,14 @@ def _add_into(
     yes: bool,
     settings: Settings,
 ) -> None:
-    with locked(scope):
-        installer.sweep(scope)
-        lock = _read_lock(scope)
+    with _mutating(scope) as lock:
         items = installer.plan_add(scope, lock, tree, selected, rename, force)
         conflicts = [i.conflict for i in items if i.conflict]
         if conflicts:
             for conflict in conflicts:
                 typer.echo(f"aeview: {conflict}", err=True)
             raise typer.Exit(EXIT_ERROR)
-        if not yes:
-            if not installui.interactive():
-                _fail("pass -y to install without the confirmation prompt")
+        if _needs_confirm(yes, "install"):
             console = installui.err()
             installui.render_add_summary(console, items, tree, scope)
             if not installui.confirm(console, f"Install {len(items)} reviewer(s)?"):
@@ -1480,7 +1504,7 @@ def _status_dict(scope: Scope, st: installer.EntryStatus) -> dict:
         "local": st.local,
         "upstream": st.upstream,
         "new_commit": st.new_commit,
-        "error": st.apply_error or st.upstream_error,
+        "error": st.detail,
     }
 
 
@@ -1498,8 +1522,8 @@ def check(
 ) -> None:
     """Check installed reviewers for upstream updates and local edits (read-only).
 
-    Exit 0 when everything is current, 1 when anything is updatable/modified/missing/gone, 2 when
-    a source is unreachable. Checks both scopes unless -p/-g is given."""
+    Exit 0 when everything is current, 1 when anything is updatable/modified/missing/gone/invalid,
+    2 when a source is unreachable. Checks both scopes unless -p/-g is given."""
     rows: list[tuple[Scope, installer.EntryStatus]] = []
     for scope in _query_scopes(project, global_, Path.cwd()):
         lock = _read_lock(scope)
@@ -1524,12 +1548,13 @@ def update(
     project: _ProjectOpt = False,
     global_: _GlobalOpt = False,
 ) -> None:
-    """Update installed reviewers to their source's latest commit (a pinned SHA never moves)."""
+    """Update installed reviewers to their source's latest commit (a pinned SHA never moves).
+
+    Exits 2 when any requested reviewer couldn't be updated (local edits without --force, or an
+    upstream that's unreachable, gone, or no longer installable)."""
     scope = _mutation_scope(project, global_, Path.cwd(), "update")
     settings = load_settings()
-    with locked(scope):
-        installer.sweep(scope)
-        lock = _read_lock(scope)
+    with _mutating(scope) as lock:
         try:
             selected = installer.select_entries(lock, names)
         except InstallError as exc:
@@ -1539,9 +1564,7 @@ def update(
             return
         with installer.inspected(scope, lock, selected) as statuses:
             changed = [st for st in statuses if st.upstream == "changed"]
-            if changed and not yes:
-                if not installui.interactive():
-                    _fail("pass -y to update without the confirmation prompt")
+            if changed and _needs_confirm(yes, "update"):
                 console = installui.err()
                 installui.render_update_summary(console, changed, scope)
                 if not installui.confirm(console, f"Update {len(changed)} reviewer(s)?"):
@@ -1551,7 +1574,7 @@ def update(
                 installer.apply_update(scope, lock, st, settings, force=force)
             write_lock(scope, lock)
     installui.render_statuses(installui.out(), [(scope, st) for st in statuses])
-    if any(st.apply_error or st.upstream == "unreachable" for st in statuses):
+    if any(st.failed for st in statuses):
         raise typer.Exit(EXIT_ERROR)
 
 
@@ -1563,19 +1586,17 @@ def install(
     """Restore the reviewers recorded in ./.aeview/reviewers-lock.json (or the global lock with -g)
     at their locked commits, verifying each against its locked hash. Never changes the lock."""
     scope = scope_for("global" if global_ else "project", Path.cwd())
-    with locked(scope):
-        installer.sweep(scope)
-        lock = _read_lock(scope)
+    with _mutating(scope) as lock:
         if not lock.reviewers:
             typer.echo(f"no reviewers in {_display_path(scope.lock_path)}")
             return
         results = installer.restore(scope, lock, load_settings(), force=force)
     for result in results:
-        if result.error:
+        if result.action is None:
             typer.echo(f"aeview: {result.name}: {result.error}", err=True)
         else:
             typer.echo(f"{result.action} {result.name}")
-    if any(r.error for r in results):
+    if any(r.action is None for r in results):
         raise typer.Exit(EXIT_ERROR)
 
 
@@ -1588,17 +1609,13 @@ def remove(
 ) -> None:
     """Remove installed reviewers (dir + lock entry); unmanaged reviewers are refused."""
     scope = _mutation_scope(project, global_, Path.cwd(), "remove from")
-    with locked(scope):
-        installer.sweep(scope)
-        lock = _read_lock(scope)
+    with _mutating(scope) as lock:
         plan = installer.plan_remove(scope, lock, names)
         if plan.errors:
             for error in plan.errors:
                 typer.echo(f"aeview: {error}", err=True)
             raise typer.Exit(EXIT_ERROR)
-        if not yes:
-            if not installui.interactive():
-                _fail("pass -y to remove without the confirmation prompt")
+        if _needs_confirm(yes, "remove"):
             question = f"Remove {', '.join(plan.names)} from {scope.label}?"
             if not installui.confirm(installui.err(), question):
                 typer.echo("nothing removed", err=True)

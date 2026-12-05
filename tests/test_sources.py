@@ -83,6 +83,10 @@ def test_local_sources_resolve_against_cwd(tmp_path):
         "https://github.com/o/r/tree/main/../x",
         "https://user:tok@github.com/o/r",  # credentials would land in a committed lock
         "https://git.example.com/r.git?token=x",
+        "https://user@github.com/o/r",
+        "ssh://git:secret@host/r.git",
+        "https://github.com/o/r/tree/main/x#dev",  # a ref twice
+        "https://gitlab.com/g/r/-/tree/main/x#dev",
         "http://github.com/o/r",
         "https://github.com/o/r/blob/main/x.md",
         "https://github.com/o",

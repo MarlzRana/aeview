@@ -169,3 +169,11 @@ def test_flow_style_frontmatter_is_refused():
 
     with pytest.raises(FrontmatterLayoutError):
         strip_override("---\n{name: x, override-harnesses: [1]}\n---\nb\n")
+
+
+def test_merge_key_override_is_refused():
+    from aeview.contenthash import FrontmatterLayoutError
+
+    text = "---\nname: x\n<<: {override-harnesses: [{harness: codex, model: m}]}\n---\nb\n"
+    with pytest.raises(FrontmatterLayoutError, match="indirectly"):
+        strip_override(text)

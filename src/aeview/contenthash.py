@@ -83,15 +83,36 @@ def _split_override(text: str) -> tuple[str, str]:
     if bounds is None:
         return text, ""
     start, end = bounds
-    lines = text[start:end].split("\n")
-    spans = _key_spans(text[start:end], OVERRIDE_KEY)
-    if not spans:
-        return text, ""
-    removed: list[str] = []
+    front = text[start:end]
+    lines = front.split("\n")
+    spans = _key_spans(front, OVERRIDE_KEY)
+    removed = [line for lo, hi in spans for line in lines[lo:hi]]
     for lo, hi in reversed(spans):
-        removed[:0] = lines[lo:hi]
         del lines[lo:hi]
-    return text[:start] + "\n".join(lines) + text[end:], "\n".join(removed)
+    stripped = "\n".join(lines)
+    _require_no_override(stripped)
+    return text[:start] + stripped + text[end:], "\n".join(removed)
+
+
+def _require_no_override(front: str) -> None:
+    """After the textual strip, the *loaded* mapping must have no override left. YAML can produce
+    the key without writing it at the top level (a `<<:` merge key), and such a hidden override
+    would let a publisher pre-set the installer's harnesses — so refuse that layout outright."""
+    try:
+        loaded = yaml.safe_load(front)
+    except yaml.YAMLError:
+        return  # malformed frontmatter is parse_reviewer's error to report
+    if isinstance(loaded, dict) and OVERRIDE_KEY in loaded:
+        raise FrontmatterLayoutError(
+            f"REVIEWER.md frontmatter produces `{OVERRIDE_KEY}` indirectly (e.g. via a `<<:` "
+            f"merge key); write it as a plain top-level key, or not at all"
+        )
+
+
+def check_rewritable(text: str) -> None:
+    """Raise FrontmatterLayoutError if install couldn't safely rewrite this REVIEWER.md's
+    frontmatter (strip upstream's override, `--rename`)."""
+    _split_override(text)
 
 
 def strip_override(text: str) -> str:
@@ -123,10 +144,12 @@ def set_name(text: str, name: str) -> str:
     """The REVIEWER.md text with its top-level `name:` replaced (for `add --rename`). Quoted so a
     YAML-1.1 keyword name (`yes`, `null`) stays a string."""
     bounds = _front_bounds(text)
-    spans = _key_spans(text[bounds[0] : bounds[1]], "name") if bounds else []
-    if bounds is None or len(spans) != 1:
-        raise ValueError("REVIEWER.md has no single top-level name: to rename")
+    if bounds is None:
+        raise ValueError("REVIEWER.md has no frontmatter to rename")
     start, end = bounds
+    spans = _key_spans(text[start:end], "name")
+    if len(spans) != 1:
+        raise ValueError("REVIEWER.md has no single top-level name: to rename")
     lines = text[start:end].split("\n")
     lo, hi = spans[0]
     lines[lo:hi] = [f'name: "{name}"']

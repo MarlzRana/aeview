@@ -19,7 +19,7 @@ from rich.text import Text
 
 from .catalog import Candidate, Catalog
 from .config import HarnessInstance
-from .contenthash import REVIEWER_FILE, reviewer_files
+from .contenthash import REVIEWER_FILE, ReviewerFilesError, reviewer_files
 from .installer import AddItem, EntryStatus, SourceTree
 from .lockfile import Scope, ScopeKind
 from .resolve import ResolveError, ReviewerFrontMatter, parse_reviewer
@@ -118,7 +118,8 @@ def _front(path: Path) -> ReviewerFrontMatter | None:
         return None
 
 
-_INVALID = Text("invalid REVIEWER.md", style="red")
+def _invalid() -> Text:
+    return Text("invalid REVIEWER.md", style="red")
 
 
 def _harness_list(harnesses: list[HarnessInstance] | None) -> str:
@@ -148,10 +149,13 @@ def _auto_cell(globs: list[str] | None) -> Text:
     return cell
 
 
-def _files_cell(item: AddItem, tree: SourceTree) -> str:
-    files = reviewer_files(item.candidate.path, tree.root)
-    size = sum(path.stat().st_size for _, path in files)
-    return f"{len(files)} ({size / 1024:.1f} KB)"
+def _files_cell(item: AddItem, tree: SourceTree) -> Text:
+    try:
+        files = reviewer_files(item.candidate.path, tree.root)
+        size = sum(path.stat().st_size for _, path in files)
+    except ReviewerFilesError, OSError:
+        return Text("unreadable", style="red")  # the install step reports the cause per reviewer
+    return Text(f"{len(files)} ({size / 1024:.1f} KB)")
 
 
 def render_add_summary(
@@ -172,7 +176,7 @@ def render_add_summary(
             name.append(")", style="dim")
         front = _front(item.candidate.path / REVIEWER_FILE)
         if front is None:
-            harnesses, auto = _INVALID, _INVALID
+            harnesses, auto = _invalid(), _invalid()
         else:
             harnesses = _harness_cell(item, scope, front)
             auto = _auto_cell(front.auto_activate_paths)
@@ -210,7 +214,7 @@ def render_update_summary(console: Console, changed: list[EntryStatus], scope: S
         new = _front(st.upstream_src.src / REVIEWER_FILE) if st.upstream_src else None
         old = _front(scope.reviewers_dir / st.name / REVIEWER_FILE)
         if new is None:
-            harnesses, auto = _INVALID, _INVALID
+            harnesses, auto = _invalid(), _invalid()
         else:
             new_h, new_auto = _harness_list(new.harnesses), "\n".join(new.auto_activate_paths or [])
             harnesses, auto = safe(new_h), _auto_cell(new.auto_activate_paths)
@@ -222,7 +226,6 @@ def render_update_summary(console: Console, changed: list[EntryStatus], scope: S
                 old_auto = "\n".join(old.auto_activate_paths or []) or "—"
                 auto = _changed(old_auto, new_auto or "—")
         if st.local == "modified":
-            harnesses = harnesses.copy()
             harnesses.append("\nlocal edits (needs --force)", style="red")
         table.add_row(safe(st.name), f"{old_commit} -> {new_commit}", harnesses, auto)
     console.print(table)
@@ -268,9 +271,8 @@ def render_statuses(console: Console, rows: list[tuple[Scope, EntryStatus]]) -> 
         style = _STATUS_STYLE.get(label.split(" + ")[0], "red")
         source = st.entry.source + (f"@{st.entry.commit[:7]}" if st.entry.commit else "")
         status = Text(label, style=style)
-        for detail in (st.upstream_error, st.apply_error):
-            if detail:
-                status.append("\n")
-                status.append_text(safe(detail))
+        if st.detail:
+            status.append("\n")
+            status.append_text(safe(st.detail))
         table.add_row(safe(st.name), scope.kind, safe(source), status)
     console.print(table)

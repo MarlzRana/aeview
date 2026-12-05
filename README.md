@@ -298,7 +298,8 @@ aeview remove tests -p
 | Any git URL | `git@host:owner/repo.git`, `ssh://…`, `https://host/owner/repo.git`, `file://…` (`#ref` allowed) |
 | Local directory | `./my-reviewers`, `/abs/path`, `~/reviewers` |
 
-`#ref` (or the `/tree/<ref>/` segment) picks a branch or tag; a full 40-character commit SHA **pins**
+`#ref` (or the `/tree/<ref>/` segment) picks a branch or tag — a branch with a slash in its name only
+works as `#feat/x` (e.g. `owner/repo/catalog#feat/x`); a full 40-character commit SHA **pins**
 the reviewer so `update` never moves it. `@name` always selects a reviewer (it never means a ref).
 Private repos use your existing git credential helper or SSH keys — aeview never reads a token, and
 a URL carrying credentials or a query string is rejected (it would land in a lock you may commit).

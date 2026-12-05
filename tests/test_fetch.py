@@ -96,3 +96,33 @@ def test_inherited_repo_env_cannot_redirect_git(repo, tmp_path, monkeypatch):
     monkeypatch.delenv("GIT_WORK_TREE")
     assert _git(victim, "rev-parse", "HEAD") == before
     assert _git(victim, "status", "--porcelain") == ""
+
+
+def test_github_https_failure_falls_back_to_ssh(monkeypatch, tmp_path):
+    calls: list[list[str]] = []
+
+    def fake_git(args, cwd=None):
+        calls.append(args)
+        if any(a.startswith("https://github.com/") for a in args):
+            raise FetchError("could not read Username")
+        if args[0] == "ls-remote":
+            return f"{_SHA}\tHEAD\n"
+        return ""
+
+    monkeypatch.setattr(fetch, "_git", fake_git)
+    remote = resolve_remote("https://github.com/o/r.git", None)
+    assert remote == fetch.Remote(url="git@github.com:o/r.git", commit=_SHA)
+    calls.clear()
+    with checkout("https://github.com/o/r.git", _SHA):
+        pass
+    fetched = [c for c in calls if c[0] == "fetch"]
+    assert [c[-2] for c in fetched] == ["https://github.com/o/r.git", "git@github.com:o/r.git"]
+
+
+def test_all_candidates_failing_reports_each(monkeypatch):
+    def fake_git(args, cwd=None):
+        raise FetchError("denied")
+
+    monkeypatch.setattr(fetch, "_git", fake_git)
+    with pytest.raises(FetchError, match="https://github.com/o/r.git: denied; git@github.com"):
+        resolve_remote("https://github.com/o/r.git", None)

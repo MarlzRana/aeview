@@ -101,6 +101,14 @@ def _github(
     )
 
 
+def _tree_ref(raw: str, fragment_ref: str | None, base: str) -> str:
+    """The ref from a `/tree/<ref>/` segment. It's always one path segment, so a branch with a
+    slash (`feat/x`) can't be expressed this way — use `owner/repo/<dir>#feat/x` instead."""
+    if fragment_ref is not None:
+        raise SourceError(f"'{base}' gives a ref twice (/tree/<ref>/ and #ref); use one")
+    return unquote(raw)
+
+
 def _parse_https(base: str, ref: str | None, selector: str | None) -> ParsedSource:
     _reject_credentials(base)
     parts = urlsplit(base)
@@ -114,7 +122,7 @@ def _parse_https(base: str, ref: str | None, selector: str | None) -> ParsedSour
             type="git",
             url=f"{parts.scheme}://{parts.netloc}/{repo_path.removesuffix('.git')}.git",
             display=f"{parts.netloc}/{repo_path}",
-            ref=unquote(segments[dash + 2]),
+            ref=_tree_ref(segments[dash + 2], ref, base),
             subpath=sanitize_subpath("/".join(segments[dash + 3 :])),
             selector=selector,
         )
@@ -128,7 +136,7 @@ def _parse_https(base: str, ref: str | None, selector: str | None) -> ParsedSour
             raise SourceError(
                 f"'{base}': only GitHub repo and /tree/<ref>/<path> URLs are supported"
             )
-        tree_ref = unquote(rest[1])
+        tree_ref = _tree_ref(rest[1], ref, base)
         return _github(owner, repo, tree_ref, sanitize_subpath("/".join(rest[2:])), selector)
     return ParsedSource(type="git", url=base, display=base, ref=ref, selector=selector)
 
