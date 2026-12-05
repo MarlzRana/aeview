@@ -100,6 +100,10 @@ def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
     wt, first = prepare(pr_repo, "7")
     (wt / "pr_file.py").write_text("stray edit\n")
     (wt / ".aeviewignore").write_text("*\n")  # untracked: would silently ignore the whole PR
+    (pr_repo / ".git" / "info" / "exclude").write_text("ignored-stray/\n")
+    (wt / "ignored-stray").mkdir()  # gitignored: only `clean -x` removes it
+    (wt / "ignored-stray" / "REVIEWER.md").write_text("x\n")
+    git(wt, "init", "-q", "nested")  # an untracked nested repo: only `clean -ff` removes it
     git(pr_repo, "checkout", "-q", "pr")
     second = commit(pr_repo, "pr_file.py", "x = 2\n", "pr push")
     push_pr_head(pr_repo)
@@ -110,6 +114,7 @@ def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
     assert wt_head(wt) == second
     assert (wt / "pr_file.py").read_text() == "x = 2\n"  # the stray edit didn't block the refresh
     assert not (wt / ".aeviewignore").exists()
+    assert not (wt / "ignored-stray").exists() and not (wt / "nested").exists()
 
 
 def test_rerun_follows_a_force_pushed_pr_head(aeview_home, pr_repo):
@@ -328,6 +333,28 @@ def test_run_worktree_ignores_the_users_checkout_config(aeview_home, pr_repo, st
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 2
     assert "all changes matched .aeviewignore" in result.stderr
+
+
+def test_run_worktree_takes_the_dedup_prompt_from_the_pr(
+    aeview_home, pr_repo, stub_gh, monkeypatch
+):
+    git(pr_repo, "checkout", "-q", "pr")
+    two = [{"harness": "claude-code", "model": "opus"}, {"harness": "claude-code", "model": "s"}]
+    make_reviewer(pr_repo, "cs", harnesses=two)  # two reviews, so the run plans a dedup
+    (pr_repo / ".aeview" / "DEDUPLICATION.md").write_text("the PR's\n")
+    git(pr_repo, "add", ".aeview")
+    git(pr_repo, "commit", "-q", "-m", "pr dedup prompt")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+    (pr_repo / ".aeview").mkdir(exist_ok=True)  # main has none; give the checkout its own
+    (pr_repo / ".aeview" / "DEDUPLICATION.md").write_text("the user's checkout's\n")
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "cs", "--dry-run"]
+    )
+    assert result.exit_code == 0, result.output
+    wt_prompt = worktrees_dir() / "repo-pr-7" / ".aeview" / "DEDUPLICATION.md"
+    assert f"dedup prompt: {wt_prompt.resolve()}" in result.stdout
 
 
 def test_run_worktree_runs_the_harnesses_in_the_worktree(
@@ -630,6 +657,7 @@ def test_resume_repins_the_worktree_to_the_reviewed_commit(
     git(pr_repo, "checkout", "-q", "main")
     wt, moved = prepare(pr_repo, "7")  # a later run of the PR moved the worktree
     assert moved != reviewed
+    (wt / "stray.txt").write_text("left by someone\n")
 
     from aeview.harness import claude_code
 
@@ -645,6 +673,7 @@ def test_resume_repins_the_worktree_to_the_reviewed_commit(
     assert resumed.exit_code == 1, resumed.output
     assert wt_head(wt) == reviewed
     assert (wt / "pr_file.py").read_text() == "x = 1\n"
+    assert not (wt / "stray.txt").exists()  # the re-pin cleans too
     # Held by this resume, on the reviewed commit, while its reviewers run; released after.
     assert held and {(h.run_id, h.head_sha) for h in held} == {(store.run_id, reviewed)}
     assert_lock_free()

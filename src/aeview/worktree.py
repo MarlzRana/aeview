@@ -160,7 +160,7 @@ def acquire_lock(wt: Path, number: str, run_id: str | None) -> WorktreeLock:
     # Never unlinked: a holder locks the inode it opened, so replacing the file would let a second
     # run lock a different inode at the same path. Not inherited by harness subprocesses (Python
     # opens files non-inheritable), so it can't outlive this process.
-    fh = path.open("a+", encoding="utf-8")
+    fh = path.open("a+", encoding="utf-8", errors="replace")  # a garbled file is still busy
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
