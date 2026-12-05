@@ -238,3 +238,66 @@ def test_run_worktree_refuses_an_unconfirmed_pr_head(
     assert result.exit_code == 2
     assert "couldn't confirm PR #7's head with gh" in result.stderr
     assert not any(runs_dir().iterdir())
+
+
+def test_run_worktree_normalizes_the_pr_number(aeview_home, pr_repo, stub_gh, monkeypatch):
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app, ["run", "--scope", "pr:007", "--worktree", "--reviewers", "default", "--dry-run"]
+    )
+    assert result.exit_code == 0, result.output
+    assert [p.name for p in worktrees_dir().iterdir()] == ["repo-pr-7"]
+
+
+def test_run_worktree_waits_for_a_push_from_the_users_checkout(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    # The push wait needs the user's branch, so it must run from the original checkout, before the
+    # fetch — inside the detached worktree it could never fire.
+    from aeview import cli
+
+    seen: list[Path] = []
+
+    def await_push(cwd, value):
+        seen.append(cwd)
+        assert not worktrees_dir().exists()  # before the worktree fetch
+        return "local HEAD has 1 commit(s) not pushed to the PR"
+
+    monkeypatch.setattr(cli, "await_push_and_notice", await_push)
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default"]
+    )
+    assert result.exit_code == 1, result.output
+    assert seen == [pr_repo]
+    assert "local HEAD has 1 commit(s) not pushed to the PR" in result.stderr
+
+
+def test_resume_of_a_worktree_run_reruns_from_the_worktree(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    from aeview.harness import claude_code
+    from aeview.runstore import RunStore
+
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default", "--json"]
+    )
+    store = RunStore(json.loads(result.stdout)["run_id"])
+    [review] = store.read_reviews()
+    review.status = "failed"
+    store.write_review(review)
+
+    cwds: list[str] = []
+    real_query = claude_code.query
+
+    def query(*, prompt, options, transport=None):
+        cwds.append(str(options.cwd))
+        return real_query(prompt=prompt, options=options, transport=transport)
+
+    monkeypatch.setattr(claude_code, "query", query)
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 1, resumed.output
+    assert cwds and set(cwds) == {str(worktrees_dir() / "repo-pr-7")}

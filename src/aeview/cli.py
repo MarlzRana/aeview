@@ -88,7 +88,7 @@ from .schema import (
     ScopeSpec,
     compose_review_schema,
 )
-from .scope import ResolvedScope, ScopeError, parse_scope, repo_root
+from .scope import ResolvedScope, ScopeError, await_push_and_notice, parse_scope, repo_root
 from .scope import resolve as resolve_scope
 from .worktree import prepare_pr_worktree
 
@@ -222,11 +222,16 @@ def run(
         names = _split_reviewers(reviewers)
         stype, value = parse_scope(scope)
         _validate_post_comments(post_comments, stype)
-        worktree_sha: str | None = None
+        pr_worktree: tuple[str, str] | None = None  # (PR number, checked-out commit)
+        push_notice: str | None = None
         if worktree:
-            number = _worktree_pr_number(stype, value)
-            cwd, worktree_sha = prepare_pr_worktree(cwd, number)
-            typer.echo(f"aeview: reviewing PR #{number} from worktree {cwd}", err=True)
+            value = _worktree_pr_number(stype, value)
+            # The wait for a just-pushed head needs the user's branch; the worktree is detached, so
+            # it's a no-op there. Run it here, before the fetch, so the fetch sees the pushed head.
+            push_notice = None if dry_run else await_push_and_notice(cwd, value)
+            cwd, sha = prepare_pr_worktree(cwd, value)
+            pr_worktree = (value, sha)
+            typer.echo(f"aeview: reviewing PR #{value} from worktree {cwd}", err=True)
         patch_text = _read_patch(value) if stype == "patch" else None
         plan = _plan_run(
             names,
@@ -242,8 +247,8 @@ def run(
             # --worktree run can check it against the checked-out commit.
             capture_head=not dry_run,
         )
-        if worktree_sha and not dry_run:
-            _require_worktree_head(value, worktree_sha, plan.bundle.head_sha)
+        if pr_worktree and not dry_run:
+            _require_worktree_head(*pr_worktree, plan.bundle.head_sha)
         # Resolve (and require an open) PR before the fan-out, so --post-comments fails fast instead
         # of spending a whole panel only to find nowhere to post.
         pr_target = resolve_pr_target(cwd, value) if post_comments else None
@@ -255,8 +260,8 @@ def run(
         typer.echo(_render_dry_run(plan, pr_target))
         raise typer.Exit(EXIT_APPROVE)
 
-    if plan.notice:
-        typer.echo(f"aeview: {plan.notice}", err=True)
+    if notice := plan.notice or push_notice:
+        typer.echo(f"aeview: {notice}", err=True)
     if plan.ignored:  # surface what .aeviewignore dropped — never silently
         typer.echo(f"aeview: excluded {len(plan.ignored)} file(s) via .aeviewignore", err=True)
     if plan.auto_activated:  # surface which reviewers the changed paths pulled in — never silently
@@ -360,10 +365,10 @@ def _worktree_pr_number(stype: str, value: str | None) -> str:
             "--worktree needs an explicit PR number: --scope pr:<n>. "
             "Drop --worktree to review from the current checkout."
         )
-    return value
+    return str(int(value))  # one PR, one worktree: pr:007 is pr:7
 
 
-def _require_worktree_head(number: str | None, worktree_sha: str, diff_sha: str | None) -> None:
+def _require_worktree_head(number: str, worktree_sha: str, diff_sha: str | None) -> None:
     """Refuse a worktree run unless the diff is pinned to the commit the worktree checked out, so
     reviewers never read files from a different commit than the diff under review."""
     if diff_sha is None:

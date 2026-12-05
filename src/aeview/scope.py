@@ -460,7 +460,7 @@ def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedSco
     # and baseRefName are identical before and after, the diff matches that exact PR state so
     # comments (now or later via `aeview post-comments`) anchor safely. If either moves mid-fetch
     # (a push or base-branch retarget), leave head_sha None so nothing anchors to a mismatched diff.
-    notice = _await_push_and_notice(cwd, value) if capture_head else None
+    notice = await_push_and_notice(cwd, value) if capture_head else None
     before = _pr_snapshot(cwd, value) if capture_head else None
     args = ["pr", "diff"] + ([value] if value else [])
     diff = _gh(args, cwd)
@@ -488,7 +488,7 @@ def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedSco
     return _result("pr", base, diff, [], head_sha=head_sha, pr_target=pr_target, notice=notice)
 
 
-def _await_push_and_notice(cwd: Path, value: str | None) -> str | None:
+def await_push_and_notice(cwd: Path, value: str | None) -> str | None:
     """If the checked-out branch's PR was just pushed, wait (bounded) for GitHub's headRefOid to
     catch up with the pushed tip; otherwise the head bracket below reads the old head, then the new
     one, and the review drops to summary-only — or both reads agree on the old head and pin a stale
