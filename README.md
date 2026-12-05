@@ -163,7 +163,9 @@ aeview run --scope pr:62 --worktree --post-comments
 aeview fetches `pull/<n>/head` from `origin`, then creates `~/.aeview/worktrees/<repo>-pr-<n>`, or
 moves it to the latest head if it already exists. The whole run (reviewer discovery,
 `.aeviewignore`, `DEDUPLICATION.md`, and the harnesses) happens inside it, so a PR that changes a
-reviewer is reviewed by its own version. Your checkout is untouched. Each PR gets one worktree,
+reviewer is reviewed by its own version. That also means the PR's author controls its review's
+config, so don't rely on `--worktree` for PRs from people you don't trust. Your checkout is
+untouched. Each PR gets one worktree,
 reused by every run and never deleted (remove it with `git worktree remove`), so `aeview resume`
 re-runs from the same directory. A later run of that PR moves the worktree forward, so resuming an
 older run reads the newer files. `--worktree` assumes `origin` hosts the PR; `--dry-run` still

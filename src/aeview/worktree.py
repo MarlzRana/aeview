@@ -14,6 +14,8 @@ from .config import aeview_home
 from .process import run_sync
 from .scope import ScopeError, repo_root
 
+_COMMON_DIR = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+
 
 def worktrees_dir() -> Path:
     return aeview_home() / "worktrees"
@@ -25,15 +27,17 @@ def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
     root = repo_root(cwd)
     if root is None:
         raise ScopeError("--worktree needs to run inside a git repository")
-    fetch = run_sync(["git", "fetch", "--quiet", "origin", f"pull/{number}/head"], cwd=root)
+    # A PR-private ref, not FETCH_HEAD: a concurrent fetch from this checkout (another PR's run)
+    # would overwrite FETCH_HEAD between our fetch and the read of it.
+    ref = f"refs/aeview/pr/{number}"
+    fetch = run_sync(["git", "fetch", "--quiet", "origin", f"+pull/{number}/head:{ref}"], cwd=root)
     if fetch.returncode != 0:
         raise ScopeError(
             f"--worktree couldn't fetch PR #{number}'s head from origin "
             f"({fetch.stderr.strip() or 'git fetch failed'}). It assumes origin hosts the PR."
         )
-    # FETCH_HEAD is per-worktree, so pin the fetched commit here, in the repo that fetched it.
-    sha = _git(["rev-parse", "FETCH_HEAD^{commit}"], root).strip()
-    common = Path(_git([*_COMMON_DIR], root).strip()).resolve()
+    sha = _git(["rev-parse", f"{ref}^{{commit}}"], root).strip()
+    common = Path(_git(_COMMON_DIR, root).strip()).resolve()
     wt = worktrees_dir() / f"{_repo_name(common)}-pr-{number}"
     if wt.exists():
         _require_same_repo(wt, root, common)
@@ -45,9 +49,6 @@ def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
         _git(["worktree", "prune"], root)  # forget a registered-but-deleted copy of this path
         _git(["worktree", "add", "--quiet", "--detach", str(wt), sha], root)
     return wt, sha
-
-
-_COMMON_DIR = ("rev-parse", "--path-format=absolute", "--git-common-dir")
 
 
 def _repo_name(common: Path) -> str:

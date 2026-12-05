@@ -44,6 +44,7 @@ def test_creates_a_detached_worktree_on_the_pr_head(aeview_home, pr_repo):
     assert wt == worktrees_dir() / "repo-pr-7"
     assert wt_head(wt) == sha == git(pr_repo, "rev-parse", "pr").strip()
     assert (wt / "pr_file.py").read_text() == "x = 1\n"
+    assert git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip() == "HEAD"  # detached, no branch
     assert not (pr_repo / "pr_file.py").exists()  # the user's checkout is untouched
 
 
@@ -60,6 +61,16 @@ def test_linked_worktrees_of_one_repo_share_the_pr_worktree(aeview_home, pr_repo
     wt, _ = prepare_pr_worktree(linked, "7")
     assert wt == worktrees_dir() / "repo-pr-7"  # named for the repo, not the linked dir
     assert prepare_pr_worktree(pr_repo, "7")[0] == wt
+
+
+def test_a_bare_clone_names_the_worktree_without_its_git_suffix(aeview_home, pr_repo, tmp_path):
+    bare = tmp_path / "proj.git"
+    git(tmp_path, "clone", "-q", "--bare", str(pr_repo), str(bare))
+    git(bare, "remote", "set-url", "origin", git(pr_repo, "remote", "get-url", "origin").strip())
+    linked = tmp_path / "proj-main"
+    git(bare, "worktree", "add", "-q", "--detach", str(linked), "main")
+    wt, _ = prepare_pr_worktree(linked, "7")
+    assert wt == worktrees_dir() / "proj-pr-7"
 
 
 def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
@@ -142,13 +153,21 @@ def test_run_worktree_records_the_worktree_as_the_run_cwd(
     assert Path(manifest["cwd"]) == worktrees_dir() / "repo-pr-7"  # resume re-runs from here
 
 
-def test_run_worktree_warns_when_the_pr_head_moved_past_the_worktree(
-    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+@pytest.mark.parametrize("moved", [True, False])
+def test_run_worktree_posts_and_warns_only_when_the_pr_head_moved(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, tmp_path, moved
 ):
-    # The stub's PR head (deadbeefcafe) differs from the fetched one, as after a mid-run push.
+    # A moved head (the stub's deadbeefcafe vs the fetched sha, as after a mid-run push) warns but
+    # still reviews and posts; a matching head stays silent.
+    if not moved:
+        monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
+    cap = tmp_path / "review.json"
+    monkeypatch.setenv("AEVIEW_GH_CAPTURE", str(cap))
     monkeypatch.chdir(pr_repo)
     result = CliRunner().invoke(
         app,
         ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default", "--post-comments"],
     )
-    assert "the PR head moved to deadbeefcafe after the worktree was checked out" in result.stderr
+    assert result.exit_code == 1, result.output  # the stub plants a finding
+    assert cap.exists()
+    assert ("the PR head moved to" in result.stderr) is moved

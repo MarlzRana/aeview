@@ -360,7 +360,7 @@ def _validate_post_comments(post_comments: bool, stype: str) -> None:
 
 
 def _worktree_pr_number(stype: str, value: str | None) -> str:
-    if stype != "pr" or not value or not value.isdigit():
+    if stype != "pr" or not value or not (value.isascii() and value.isdecimal()):
         raise ScopeError(
             "--worktree needs an explicit PR number: --scope pr:<n>. "
             "Drop --worktree to review from the current checkout."
