@@ -8,17 +8,15 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Literal
 
 from pydantic import ValidationError
 
-from .resolve import RESERVED_REVIEWER_NAMES, SAFE_REVIEWER_NAME
 from .runstore import atomic_write_text
 from .schema import ReviewerLock
 
 LOCK_FILE = "reviewers-lock.json"
-_GIT_URL_PREFIXES = ("https://", "ssh://", "git@", "file://")
 ScopeKind = Literal["project", "global"]
 
 
@@ -66,30 +64,6 @@ def read_lock(scope: Scope) -> ReviewerLock:
         lock = ReviewerLock.model_validate_json(text)
     except ValidationError as exc:
         raise LockError(f"{scope.lock_path} is not a valid reviewer lock: {exc}") from exc
-    # A lock is often committed, so it's untrusted input: every name becomes a path under the
-    # reviewers dir (and a rename target), so reject anything that isn't a plain reviewer name
-    # before `../../.git/hooks` or an absolute key can steer a restore outside it.
-    for name, entry in lock.reviewers.items():
-        for value in (name, entry.source_name):
-            if value is not None and (
-                not SAFE_REVIEWER_NAME.fullmatch(value) or value in RESERVED_REVIEWER_NAMES
-            ):
-                raise LockError(f"{scope.lock_path} has an invalid reviewer name {value!r}")
-        # `path` is joined onto a checkout and `url` handed to git: keep the one relative and
-        # inside, and the other on the transports `aeview add` itself records (never `ext::`).
-        parts = PurePosixPath(entry.path).parts
-        if entry.path.startswith("/") or ".." in parts or "\\" in entry.path:
-            raise LockError(f"{scope.lock_path}: '{name}' has an unsafe path {entry.path!r}")
-        if entry.source_type != "local" and not entry.url.startswith(_GIT_URL_PREFIXES):
-            raise LockError(f"{scope.lock_path}: '{name}' has an unsupported url {entry.url!r}")
-        # A local url is relative to the scope root only when `add` found it inside; `..` would
-        # point a committed lock at the rest of the machine (absolute stays the explicit form).
-        if (
-            entry.source_type == "local"
-            and not entry.url.startswith("/")
-            and (".." in PurePosixPath(entry.url).parts or "\\" in entry.url)
-        ):
-            raise LockError(f"{scope.lock_path}: '{name}' has an unsafe local url {entry.url!r}")
     return lock
 
 

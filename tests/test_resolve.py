@@ -215,6 +215,15 @@ def test_override_harnesses_win_over_fallback(tmp_path):
     assert [h.instance.model for h in r.harnesses] == ["mine"]
 
 
+def test_underscore_override_harnesses_key_rejected(tmp_path):
+    # One accepted spelling: the loader, the hash, and the install strip all key on the kebab form.
+    _write_reviewer_md(
+        tmp_path, "python", "name: python\noverride_harnesses: [{harness: codex, model: m}]"
+    )
+    with pytest.raises(ResolveError, match="invalid frontmatter"):
+        resolve_reviewer("python", tmp_path, _settings())
+
+
 def test_empty_override_harnesses_raises(tmp_path):
     _write_reviewer_md(tmp_path, "python", "name: python\noverride-harnesses: []")
     with pytest.raises(ResolveError, match="override-harnesses:` is present but empty"):

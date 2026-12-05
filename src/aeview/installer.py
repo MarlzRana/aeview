@@ -113,10 +113,7 @@ def _materialize(
     src: Path, root: Path, dest: Path, name: str, source_name: str, override: str
 ) -> None:
     """Write the installed form of reviewer `src` (contained in `root`) into the new dir `dest`."""
-    try:
-        files = reviewer_files(src, root, max_files=MAX_REVIEWER_FILES)
-    except ReviewerFilesError as exc:
-        raise InstallError(str(exc)) from exc
+    files = reviewer_files(src, root, max_files=MAX_REVIEWER_FILES)
     total = sum(path.stat().st_size for _, path in files)
     if total > MAX_REVIEWER_BYTES:
         raise InstallError(f"{source_name} is {total} bytes (limit {MAX_REVIEWER_BYTES})")
@@ -132,11 +129,6 @@ def _materialize(
             continue
         shutil.copyfile(path, target)
         shutil.copymode(path, target)
-
-
-def _stage(scope: Scope, name: str) -> Path:
-    _target(scope, name)  # validates the name before it's used in a path
-    return _txn_dir(scope, name, "tmp")
 
 
 def _swap_in(scope: Scope, name: str, staged: Path) -> None:
@@ -215,7 +207,7 @@ def _install_from(
         # Missing, unreadable, or a layout we can't safely cut an override from: there's no
         # override to carry, and only a forced (or missing-copy) replace gets here.
         override = ""
-    staged = _stage(scope, name)
+    staged = _txn_dir(scope, name, "tmp")
     try:
         _materialize(src, root, staged, name, source_name, override)
         load_reviewer(staged, name, settings)
@@ -275,7 +267,13 @@ class AddItem:
 
 
 def _same_source(entry: ReviewerLockEntry, tree: SourceTree, scope: Scope, relpath: str) -> bool:
-    return entry.url == _lock_url(tree, scope) and entry.path == relpath
+    """Same url, path, *and* ref: re-adding without the `#v1`/SHA a reviewer was pinned to would
+    silently unpin it, so a different ref is a different source (`--force` to switch)."""
+    return (
+        entry.url == _lock_url(tree, scope)
+        and entry.path == relpath
+        and entry.ref == tree.parsed.ref
+    )
 
 
 def _lock_url(tree: SourceTree, scope: Scope) -> str:
@@ -298,18 +296,22 @@ def plan_add(
         exists = _target(scope, name).exists()
         entry = lock.reviewers.get(name)
         item = AddItem(candidate, name, replaces=exists)
-        if exists and not force:
-            if entry is None:
-                item.conflict = (
-                    f"{scope.reviewers_dir / name} exists and isn't managed by aeview "
-                    f"(--force to overwrite)"
-                )
-            elif not _same_source(entry, tree, scope, candidate.relpath):
-                item.conflict = (
-                    f"'{name}' is already installed from {entry.source} (--force to overwrite)"
-                )
-            elif local_state(scope, name, entry) == "modified":
-                item.conflict = _modified_msg(name)
+        if force:
+            pass
+        elif entry is not None and not _same_source(entry, tree, scope, candidate.relpath):
+            # Checked even when the dir is missing (a fresh clone before `aeview install`): the
+            # lock entry is what records the source, and a teammate committed it.
+            ref = f"#{entry.ref}" if entry.ref else ""
+            item.conflict = (
+                f"'{name}' is already installed from {entry.source}{ref} (--force to replace it)"
+            )
+        elif exists and entry is None:
+            item.conflict = (
+                f"{scope.reviewers_dir / name} exists and isn't managed by aeview "
+                f"(--force to overwrite)"
+            )
+        elif exists and entry is not None and local_state(scope, name, entry) == "modified":
+            item.conflict = _modified_msg(name)
         items.append(item)
     return items
 
@@ -519,8 +521,8 @@ def apply_update(
 @dataclass(slots=True)
 class RestoreResult:
     name: str
-    action: Literal["kept", "restored"] | None  # None = failed, see `error`
-    error: str | None = None
+    action: Literal["kept", "restored", "failed"]
+    error: str | None = None  # set exactly when action == "failed"
 
 
 def restore(
@@ -535,7 +537,7 @@ def restore(
         if state == "ok":
             results[name] = RestoreResult(name, "kept")
         elif state == "modified" and not force:
-            results[name] = RestoreResult(name, None, _modified_msg(name))
+            results[name] = RestoreResult(name, "failed", _modified_msg(name))
         else:
             todo.setdefault((entry.source_type, entry.url, entry.commit), []).append(name)
 
@@ -547,7 +549,7 @@ def restore(
                     results[name] = _restore_one(scope, entry, name, root, settings, force=force)
         except (FetchError, InstallError) as exc:
             for name in names:
-                results[name] = RestoreResult(name, None, str(exc))
+                results[name] = RestoreResult(name, "failed", str(exc))
     return [results[n] for n in sorted(results)]
 
 
@@ -578,15 +580,16 @@ def _restore_one(
     src = _reviewer_src(root, entry.path)
     source_name = entry.source_name or name
     if src is None:
-        return RestoreResult(name, None, f"{entry.path} is not in the source at the locked commit")
+        missing = f"{entry.path} is not in the source at the locked commit"
+        return RestoreResult(name, "failed", missing)
     try:
         if _upstream_hash(src, root, name, source_name) != entry.hash:
             return RestoreResult(
-                name, None, "source content doesn't match the lock hash (run `aeview update`)"
+                name, "failed", "source content doesn't match the lock hash (run `aeview update`)"
             )
         _install_from(scope, src, root, name, source_name, settings, entry=entry, force=force)
     except INSTALL_ERRORS as exc:
-        return RestoreResult(name, None, str(exc))
+        return RestoreResult(name, "failed", str(exc))
     return RestoreResult(name, "restored")
 
 

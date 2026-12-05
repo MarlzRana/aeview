@@ -64,11 +64,13 @@ def _key_spans(front: str, key_name: str) -> list[tuple[int, int]]:
         )
     lines = front.split("\n")
     spans: list[tuple[int, int]] = []
-    for key, value in node.value:
+    for i, (key, _value) in enumerate(node.value):
         if not (isinstance(key, yaml.ScalarNode) and key.value == key_name):
             continue
         start = key.start_mark.line
-        end = value.end_mark.line + (1 if value.end_mark.column > 0 else 0)
+        # Up to the next top-level key's line (not the value's end mark, which lands *on* that
+        # line whenever the mapping is indented), then back off trailing blank/comment lines.
+        end = node.value[i + 1][0].start_mark.line if i + 1 < len(node.value) else len(lines)
         end = max(end, start + 1)
         while end > start + 1 and _is_filler(lines[end - 1]):
             end -= 1
@@ -126,8 +128,23 @@ def strip_override(text: str) -> str:
 
 
 def extract_override(text: str) -> str:
-    """The raw `override-harnesses:` block lines ("" when the file has none)."""
-    return _split_override(text)[1]
+    """The `override-harnesses:` block to carry into a new upstream copy ("" when there's none):
+    its raw lines when they stand alone, else — when they lean on a YAML anchor defined elsewhere
+    in the frontmatter (`override-harnesses: *base`), which the new upstream may not define — the
+    resolved value written out as a self-contained block."""
+    text = _lf(text)
+    block = _split_override(text)[1]
+    if not block:
+        return ""
+    try:
+        yaml.safe_load(block)
+        return block
+    except yaml.YAMLError:
+        pass
+    bounds = _front_bounds(text)
+    assert bounds is not None  # a block was found, so there's frontmatter
+    value = yaml.safe_load(text[bounds[0] : bounds[1]])[OVERRIDE_KEY]
+    return yaml.safe_dump({OVERRIDE_KEY: value}, sort_keys=False).rstrip("\n")
 
 
 def splice_override(text: str, block: str) -> str:

@@ -17,10 +17,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeGuard
+from typing import TypeGuard
 from urllib.parse import unquote, urlsplit
 
-SourceType = Literal["github", "git", "local"]
+from .schema import LockSourceType as SourceType
 
 _GITHUB_HOST = "github.com"
 _SHORTHAND = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/.+)?")

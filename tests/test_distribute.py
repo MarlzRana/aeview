@@ -1064,3 +1064,119 @@ def test_git_lock_entry_without_a_commit_is_rejected(upstream, project):
     lock_path.write_text(json.dumps(data))
     res = _run("install")
     assert res.exit_code == 2 and "needs a `commit`" in res.output
+
+
+# --- cycle-6 review fixes -----------------------------------------------------------------------
+
+
+def test_re_adding_without_the_pinned_ref_is_refused(upstream, project):
+    upstream._git("tag", "v1")
+    assert _run("add", f"{upstream.url}#v1@perf", "-p", "-y").exit_code == 0
+    res = _run("add", upstream.url, "--all", "-p", "-y")
+    assert res.exit_code == 2 and "already installed from" in res.output and "#v1" in res.output
+    assert _lock(project)["reviewers"]["perf"]["ref"] == "v1"
+
+
+def test_add_refuses_to_repoint_a_locked_reviewer_whose_dir_is_missing(upstream, project, tmp_path):
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    shutil.rmtree(_installed(project, "sec").parent)  # a fresh clone, before `aeview install`
+    other = Upstream(tmp_path / "other")
+    other.reviewer("sec")
+    other.commit()
+    res = _run("add", f"{other.url}@sec", "-p", "-y")
+    assert res.exit_code == 2 and "already installed from" in res.output
+    assert _lock(project)["reviewers"]["sec"]["url"] == upstream.url
+
+
+def test_crlf_reviewer_loads_before_and_after_update(upstream, project):
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    md = _installed(project, "sec")
+    md.write_bytes(md.read_bytes().replace(b"\n", b"\r\n"))
+    settings = Settings(fallback_reviewer_harnesses=[HarnessInstance(harness="codex", model="m")])
+    assert resolve_reviewer("sec", project, settings).name == "sec"  # loads as CRLF
+    assert _run("check", "-p").exit_code == 0
+
+
+def test_an_aliased_override_survives_an_upstream_that_drops_the_anchor(upstream, project):
+    upstream.reviewer("sec", extra="harnesses: &base [{harness: codex, model: gpt}]\n")
+    upstream.commit()
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    md = _installed(project, "sec")
+    md.write_text(md.read_text().replace("---\nBODY", "override-harnesses: *base\n---\nBODY"))
+    assert _run("check", "-p").exit_code == 0
+    upstream.reviewer("sec", body="NEW", extra="harnesses: [{harness: copilot, model: x}]\n")
+    upstream.commit()
+    res = _run("update", "-p", "-y")
+    assert res.exit_code == 0, res.output
+    settings = Settings()
+    r = resolve_reviewer("sec", project, settings)
+    assert (r.harness_source, [h.instance.model for h in r.harnesses]) == (
+        "override-harnesses",
+        ["gpt"],
+    )
+
+
+def test_absolute_local_source_round_trips(project):
+    outside = project.parent / "elsewhere" / "mine"
+    outside.mkdir(parents=True)
+    (outside / "REVIEWER.md").write_text(_md("mine"))
+    assert _run("add", str(outside.parent), "-p", "-y").exit_code == 0
+    assert _lock(project)["reviewers"]["mine"]["url"] == str(outside.parent.resolve())
+    assert _run("check", "-p").exit_code == 0
+    shutil.rmtree(_installed(project, "mine").parent)
+    assert _run("install").exit_code == 0 and _installed(project, "mine").exists()
+
+
+def test_doctor_checks_the_global_lock_too(upstream, project, aeview_home):
+    from aeview.doctor import run_doctor
+
+    assert _run("add", f"{upstream.url}@perf", "-g", "-y").exit_code == 0
+    checks = {c.name: c for c in run_doctor(project, Settings()).checks}
+    assert checks["lock:global"].status == "ok"
+    (aeview_home / "reviewers-lock.json").write_text("{broken")
+    checks = {c.name: c for c in run_doctor(project, Settings()).checks}
+    assert checks["lock:global"].status == "fail"
+
+
+def test_add_screen_discloses_dropped_and_kept_overrides(upstream, project, monkeypatch):
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    md = _installed(project, "sec")
+    md.write_text(md.read_text().replace("---\nBODY", f"{_OVERRIDE}---\nBODY"))
+    upstream.reviewer(
+        "sec",
+        extra="harnesses: [{harness: codex, model: gpt}]\n" + _OVERRIDE.replace("mine", "theirs"),
+    )
+    upstream.commit()
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+    res = runner.invoke(
+        app, ["add", f"{upstream.url}@sec", "-p"], input="n\n", env={"COLUMNS": "200"}
+    )
+    assert "upstream override-harnesses dropped" in res.output
+    assert "your override kept" in res.output and "claude-code:mine" in res.output
+
+
+def test_indented_frontmatter_strips_only_the_override(upstream, project):
+    from aeview.contenthash import strip_override
+
+    text = (
+        "---\n  name: x\n  override-harnesses:\n    - {harness: codex, model: m}\n"
+        "  harnesses:\n    - {harness: codex, model: up}\n---\nb\n"
+    )
+    assert strip_override(text) == (
+        "---\n  name: x\n  harnesses:\n    - {harness: codex, model: up}\n---\nb\n"
+    )
+
+
+@pytest.mark.parametrize("cmd", [["add", "x", "-p", "-g", "-y"], ["check", "-p", "-g"]])
+def test_project_and_global_together_is_an_error(project, cmd):
+    res = _run(*cmd)
+    assert res.exit_code == 2 and "pass only one of" in res.output
+
+
+def test_reviewers_locked_at_different_commits_are_assessed_separately(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="PERF V2")
+    upstream.commit()
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0  # at the newer commit
+    rows = {r["name"]: r["status"] for r in json.loads(_run("check", "-p", "--json").output)}
+    assert rows == {"perf": "update available", "sec": "up-to-date"}

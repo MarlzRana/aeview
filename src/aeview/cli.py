@@ -1371,12 +1371,8 @@ def _select_candidates(
 ) -> list[Candidate]:
     selectors = [s for s in (parsed.selector, *reviewer) if s]
     valid = catalog.valid
-    if all_:
-        if selectors:
-            _fail("--all can't be combined with @name or --reviewer")
-        if not valid:
-            _fail(f"no valid reviewers in {parsed.display}")
-        return valid
+    if all_ and selectors:
+        _fail("--all can't be combined with @name or --reviewer")
     if selectors:
         by_name = {c.name: c for c in catalog.candidates}
         chosen: list[Candidate] = []
@@ -1400,7 +1396,7 @@ def _select_candidates(
         return chosen
     if not valid:
         _fail(f"no valid reviewers in {parsed.display}")
-    if len(valid) == 1:
+    if all_ or len(valid) == 1:
         return valid
     if not installui.interactive():
         _fail(
@@ -1442,6 +1438,7 @@ def add(
     """Install reviewers from a git repository or local directory, recording them in the lock."""
     cwd = Path.cwd()
     settings = load_settings()
+    _flagged_scope(project, global_, cwd)  # contradictory flags fail before any fetch
     if rename is not None and (
         not SAFE_REVIEWER_NAME.fullmatch(rename) or rename in RESERVED_REVIEWER_NAMES
     ):
@@ -1604,11 +1601,11 @@ def install(
             return
         results = installer.restore(scope, lock, load_settings(), force=force)
     for result in results:
-        if result.action is None:
+        if result.action == "failed":
             _warn(f"{result.name}: {result.error}")
         else:
             typer.echo(f"{result.action} {result.name}")
-    if any(r.action is None for r in results):
+    if any(r.action == "failed" for r in results):
         raise typer.Exit(EXIT_ERROR)
 
 

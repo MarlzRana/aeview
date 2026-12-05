@@ -12,13 +12,14 @@ only camelCase surface; see `config.py`).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from jsonschema.validators import validator_for
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Severity = Literal["critical", "high", "medium", "low"]
 Category = Literal["bug", "security", "regression", "test_gap", "maintainability"]
@@ -333,7 +334,27 @@ class RunManifest(BaseModel):
     pr_post: PrPost | None = None
 
 
+# Names that can't be reviewers because they're CLI keywords. `all` is the bulk-sweep
+# keyword for --reviewers, so a reviewer named `all` would be unreachable by name.
+RESERVED_REVIEWER_NAMES = {"all"}
+# A reviewer name is also a directory name (`init`, `add`), so it's confined to a safe charset.
+# fullmatch (not match): re's `$` also matches before a trailing newline, so `match` would let
+# a name like "foo\n" through and create a newline-bearing reviewer dir.
+SAFE_REVIEWER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
 LockSourceType = Literal["github", "git", "local"]
+# The transports `aeview add` records for a git source (never `ext::` and friends).
+_GIT_URL_PREFIXES = ("https://", "ssh://", "git@", "file://")
+
+
+def _check_reviewer_name(value: str) -> str:
+    if not SAFE_REVIEWER_NAME.fullmatch(value) or value in RESERVED_REVIEWER_NAMES:
+        raise ValueError(f"invalid reviewer name {value!r}")
+    return value
+
+
+def _unsafe_relpath(value: str) -> bool:
+    return value.startswith("/") or "\\" in value or ".." in PurePosixPath(value).parts
 
 
 class ReviewerLockEntry(BaseModel):
@@ -351,10 +372,34 @@ class ReviewerLockEntry(BaseModel):
     source_name: str | None = None  # the upstream name, when installed under --rename
     hash: str  # contenthash.hash_reviewer_dir of the installed dir
 
+    # A lock is usually committed, so every entry is untrusted input: these rules live on the type
+    # (not on one read path), so no entry that reaches a path join or git can violate them.
+    @field_validator("source_name")
+    @classmethod
+    def _safe_source_name(cls, value: str | None) -> str | None:
+        return None if value is None else _check_reviewer_name(value)
+
+    @field_validator("path")
+    @classmethod
+    def _contained_path(cls, value: str) -> str:
+        if _unsafe_relpath(value):
+            raise ValueError(f"unsafe path {value!r} (must be relative, inside the source)")
+        return value
+
     @model_validator(mode="after")
-    def _commit_iff_git(self) -> ReviewerLockEntry:
+    def _source_consistent(self) -> ReviewerLockEntry:
         if (self.commit is None) != (self.source_type == "local"):
             raise ValueError("a git source needs a `commit`; a local source has none")
+        if self.source_type != "local" and not self.url.startswith(_GIT_URL_PREFIXES):
+            raise ValueError(f"unsupported url {self.url!r}")
+        # A relative local url is scope-root-relative; `..` would reach the rest of the machine
+        # (an absolute path stays the explicit out-of-scope form).
+        if (
+            self.source_type == "local"
+            and not self.url.startswith("/")
+            and (_unsafe_relpath(self.url))
+        ):
+            raise ValueError(f"unsafe local url {self.url!r}")
         return self
 
 
@@ -365,6 +410,13 @@ class ReviewerLock(BaseModel):
 
     version: Literal[1] = 1
     reviewers: dict[str, ReviewerLockEntry] = Field(default_factory=dict)
+
+    @field_validator("reviewers")
+    @classmethod
+    def _safe_names(cls, value: dict[str, ReviewerLockEntry]) -> dict[str, ReviewerLockEntry]:
+        for name in value:
+            _check_reviewer_name(name)
+        return value
 
 
 def review_output_json_schema() -> dict:

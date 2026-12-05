@@ -13,7 +13,6 @@ the frontmatter `name`.
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -26,19 +25,17 @@ from jsonschema.validators import validator_for
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .config import HarnessInstance, Settings, ensure_seeded, split_frontmatter
-from .schema import CUSTOMIZABLE_SLOTS, RosterEntry
+from .schema import (  # noqa: F401 - the names are re-exported for callers of resolve
+    CUSTOMIZABLE_SLOTS,
+    RESERVED_REVIEWER_NAMES,
+    SAFE_REVIEWER_NAME,
+    RosterEntry,
+)
 
 REVIEWER_FILE = "REVIEWER.md"
 DEDUP_PROMPT_FILE = "DEDUPLICATION.md"
 _AEVIEW_DIR = ".aeview"
 _REVIEWERS = "reviewers"
-# Names that can't be reviewers because they're CLI keywords. `all` is the bulk-sweep
-# keyword for --reviewers, so a reviewer named `all` would be unreachable by name.
-RESERVED_REVIEWER_NAMES = {"all"}
-# A reviewer name is also a directory name (`init`, `add`), so it's confined to a safe charset.
-# fullmatch (not match): re's `$` also matches before a trailing newline, so `match` would let
-# a name like "foo\n" through and create a newline-bearing reviewer dir.
-SAFE_REVIEWER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 # Bounds on a user-supplied custom-schema fragment. The reviewer is a trusted checked-in artifact,
 # but the fragment is fed to make_strict_schema (which recurses) and embedded in every harness
@@ -149,7 +146,9 @@ def parse_reviewer(path: Path) -> tuple[ReviewerFrontMatter, str]:
         # removed in the gap, or not UTF-8). Normalize to ResolveError so the sweep + `reviewers`
         # stay resilient.
         raise ResolveError(f"{path} could not be read: {exc}") from exc
-    front, body = split_frontmatter(text)
+    # CRLF -> LF, as the install hash and rewrites do: an editor or `core.autocrlf` must not make
+    # a reviewer that `aeview check` calls up-to-date fail to load here.
+    front, body = split_frontmatter(text.replace("\r\n", "\n"))
     if front is None:
         raise ResolveError(f"{path} is missing or has malformed YAML frontmatter")
     try:
