@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from aeview.cli import app
+from aeview.config import runs_dir
+from aeview.scope import ScopeError
+from aeview.worktree import prepare_pr_worktree, worktrees_dir
+from conftest import commit, git, make_reviewer
+
+
+@pytest.fixture
+def pr_repo(git_repo, tmp_path):
+    """`git_repo` on main with a bare origin that carries PR #7 as `refs/pull/7/head`, whose commit
+    adds pr_file.py and a `pronly` reviewer that main doesn't have."""
+    remote = tmp_path / "remote.git"
+    git(git_repo, "init", "-q", "--bare", str(remote))
+    git(git_repo, "remote", "add", "origin", str(remote))
+    git(git_repo, "checkout", "-q", "-b", "pr")
+    make_reviewer(git_repo, "pronly")
+    git(git_repo, "add", ".aeview")
+    commit(git_repo, "pr_file.py", "x = 1\n", "pr change")
+    push_pr_head(git_repo)
+    git(git_repo, "checkout", "-q", "main")
+    return git_repo
+
+
+def push_pr_head(repo: Path) -> str:
+    git(repo, "push", "-q", "--force", "origin", "HEAD:refs/pull/7/head")
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def wt_head(wt: Path) -> str:
+    return git(wt, "rev-parse", "HEAD").strip()
+
+
+def test_creates_a_detached_worktree_on_the_pr_head(aeview_home, pr_repo):
+    wt, sha = prepare_pr_worktree(pr_repo, "7")
+    assert wt == worktrees_dir() / "repo-pr-7"
+    assert wt_head(wt) == sha == git(pr_repo, "rev-parse", "pr").strip()
+    assert (wt / "pr_file.py").read_text() == "x = 1\n"
+    assert not (pr_repo / "pr_file.py").exists()  # the user's checkout is untouched
+
+
+def test_works_from_a_subdirectory(aeview_home, pr_repo):
+    sub = pr_repo / "sub"
+    sub.mkdir()
+    wt, _ = prepare_pr_worktree(sub, "7")
+    assert wt == worktrees_dir() / "repo-pr-7"
+
+
+def test_linked_worktrees_of_one_repo_share_the_pr_worktree(aeview_home, pr_repo, tmp_path):
+    linked = tmp_path / "linked-checkout"
+    git(pr_repo, "worktree", "add", "-q", "--detach", str(linked))
+    wt, _ = prepare_pr_worktree(linked, "7")
+    assert wt == worktrees_dir() / "repo-pr-7"  # named for the repo, not the linked dir
+    assert prepare_pr_worktree(pr_repo, "7")[0] == wt
+
+
+def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
+    wt, first = prepare_pr_worktree(pr_repo, "7")
+    (wt / "pr_file.py").write_text("stray edit\n")
+    git(pr_repo, "checkout", "-q", "pr")
+    second = commit(pr_repo, "pr_file.py", "x = 2\n", "pr push")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+
+    again, sha = prepare_pr_worktree(pr_repo, "7")
+    assert again == wt and sha == second != first
+    assert wt_head(wt) == second
+    assert (wt / "pr_file.py").read_text() == "x = 2\n"  # the stray edit didn't block the refresh
+
+
+def test_recreates_a_worktree_deleted_out_from_under_git(aeview_home, pr_repo):
+    wt, sha = prepare_pr_worktree(pr_repo, "7")
+    shutil.rmtree(wt)  # still registered with git, but gone
+    again, again_sha = prepare_pr_worktree(pr_repo, "7")
+    assert again == wt and again_sha == sha and wt_head(wt) == sha
+
+
+def test_unknown_pr_fails_with_the_origin_assumption(aeview_home, pr_repo):
+    with pytest.raises(ScopeError, match="couldn't fetch PR #8's head from origin"):
+        prepare_pr_worktree(pr_repo, "8")
+
+
+def test_refuses_a_same_named_dir_from_another_repo(aeview_home, pr_repo, tmp_path):
+    other = tmp_path / "other"
+    git(tmp_path, "init", "-q", str(other))
+    worktrees_dir().mkdir(parents=True)
+    shutil.move(other, worktrees_dir() / "repo-pr-7")
+    with pytest.raises(ScopeError, match="isn't a worktree of"):
+        prepare_pr_worktree(pr_repo, "7")
+
+
+def test_outside_a_repo_errors(aeview_home, tmp_path):
+    with pytest.raises(ScopeError, match="inside a git repository"):
+        prepare_pr_worktree(tmp_path, "7")
+
+
+# --- aeview run --worktree --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scope", ["pr", "working-tree", "branch", "pr:abc"])
+def test_run_worktree_needs_an_explicit_pr_number(aeview_home, pr_repo, monkeypatch, scope):
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(app, ["run", "--scope", scope, "--worktree", "--dry-run"])
+    assert result.exit_code == 2
+    assert "--worktree needs an explicit PR number" in result.stderr
+    assert not worktrees_dir().exists()
+
+
+def test_run_worktree_dry_run_resolves_reviewers_from_the_pr(
+    aeview_home, pr_repo, stub_gh, monkeypatch
+):
+    # `pronly` exists only on the PR head, so resolving it proves the run moved into the worktree.
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "pronly", "--dry-run"]
+    )
+    assert result.exit_code == 0, result.output
+    wt = worktrees_dir() / "repo-pr-7"
+    assert f"reviewing PR #7 from worktree {wt}" in result.stderr
+    assert "pronly" in result.stdout
+    assert (wt / "pr_file.py").exists()
+
+
+def test_run_worktree_records_the_worktree_as_the_run_cwd(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default", "--json"]
+    )
+    assert result.exit_code == 1, result.output  # the stub plants a finding
+    run_id = json.loads(result.stdout)["run_id"]
+    manifest = json.loads((runs_dir() / run_id / "run.json").read_text())
+    assert Path(manifest["cwd"]) == worktrees_dir() / "repo-pr-7"  # resume re-runs from here
+
+
+def test_run_worktree_warns_when_the_pr_head_moved_past_the_worktree(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    # The stub's PR head (deadbeefcafe) differs from the fetched one, as after a mid-run push.
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app,
+        ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default", "--post-comments"],
+    )
+    assert "the PR head moved to deadbeefcafe after the worktree was checked out" in result.stderr

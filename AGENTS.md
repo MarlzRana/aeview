@@ -62,6 +62,7 @@ reads the manifest (liveness-adjusted) and renders progress; `--wait` polls to t
 | `config.py` | `~/.aeview` paths, self-seeding (`SEED_FILES`, write-if-absent), `Settings`/`Retention`/`HarnessInstance`/`HarnessSettings` (the **camelCase** boundary), `load_dedup_prompt`, `split_frontmatter`. |
 | `resolve.py` | Reviewer walk-up discovery, `REVIEWER.md` frontmatter parse/validate, `build_roster`. |
 | `scope.py` | Diff acquisition: scope grammar + all 8 resolvers, base resolution, conflict detection. Forces git diff config (`_GIT_BASE`). |
+| `worktree.py` | `run --worktree`: create/refresh the per-PR worktree (`~/.aeview/worktrees/<repo>-pr-<n>`) the whole run then executes from. |
 | `bundle.py` | Inline-vs-self-collect decision (`build_bundle`). |
 | `ignore.py` | `.aeviewignore` (gitignore semantics via `pathspec`), diff-block filtering, `changed_paths`. |
 | `activate.py` | Auto-activation (`PurePath.full_match` literal globs — *not* the gitignore engine). |

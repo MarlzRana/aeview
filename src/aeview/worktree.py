@@ -1,0 +1,73 @@
+"""Per-PR review worktree for `aeview run --worktree`.
+
+`--scope pr:<n>` takes its diff from `gh`, but reviewers read files from the tree they run in; a
+detached worktree on the PR head gives them the PR's real files without touching the user's
+checkout. One worktree per (repo, PR), reused and refreshed on every run, never deleted — so a
+`resume` (which re-runs from the recorded cwd) still finds it.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from .config import aeview_home
+from .process import run_sync
+from .scope import ScopeError, repo_root
+
+
+def worktrees_dir() -> Path:
+    return aeview_home() / "worktrees"
+
+
+def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
+    """Create or refresh `~/.aeview/worktrees/<repo>-pr-<n>` on PR #n's head; return its path and
+    the checked-out commit."""
+    root = repo_root(cwd)
+    if root is None:
+        raise ScopeError("--worktree needs to run inside a git repository")
+    fetch = run_sync(["git", "fetch", "--quiet", "origin", f"pull/{number}/head"], cwd=root)
+    if fetch.returncode != 0:
+        raise ScopeError(
+            f"--worktree couldn't fetch PR #{number}'s head from origin "
+            f"({fetch.stderr.strip() or 'git fetch failed'}). It assumes origin hosts the PR."
+        )
+    # FETCH_HEAD is per-worktree, so pin the fetched commit here, in the repo that fetched it.
+    sha = _git(["rev-parse", "FETCH_HEAD^{commit}"], root).strip()
+    common = Path(_git([*_COMMON_DIR], root).strip()).resolve()
+    wt = worktrees_dir() / f"{_repo_name(common)}-pr-{number}"
+    if wt.exists():
+        _require_same_repo(wt, root, common)
+        # --force: the worktree is aeview-owned and reviewers are read-only, so any local edit in it
+        # is stray and must not block moving it to the new head.
+        _git(["checkout", "--quiet", "--force", "--detach", sha], wt)
+    else:
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        _git(["worktree", "prune"], root)  # forget a registered-but-deleted copy of this path
+        _git(["worktree", "add", "--quiet", "--detach", str(wt), sha], root)
+    return wt, sha
+
+
+_COMMON_DIR = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+
+
+def _repo_name(common: Path) -> str:
+    # Named from the shared git dir, not the toplevel: run from any linked worktree of the repo, the
+    # toplevel is that worktree's dir, which would split one PR across several review worktrees.
+    return common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
+
+
+def _require_same_repo(wt: Path, root: Path, common: Path) -> None:
+    # The path is keyed on the repo's directory name, so two clones named alike would share it;
+    # refuse rather than review one repo's PR against another repo's files.
+    res = run_sync(["git", *_COMMON_DIR], cwd=wt)
+    if res.returncode != 0 or Path(res.stdout.strip()).resolve() != common:
+        raise ScopeError(
+            f"{wt} exists but isn't a worktree of {root}; remove it and re-run with --worktree"
+        )
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    res = run_sync(["git", *args], cwd=cwd)
+    if res.returncode != 0:
+        raise ScopeError(res.stderr.strip() or f"git {' '.join(args)} failed")
+    return res.stdout

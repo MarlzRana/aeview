@@ -150,6 +150,25 @@ Notes:
 - **`--allow-conflicts`** reviews despite an in-progress merge/rebase (refused by default).
 - Base resolution order: explicit value → the PR base → `origin/HEAD` → `main`/`master`/`trunk`.
 
+### Reviewing a PR from a worktree
+
+`--scope pr` takes the diff from GitHub, but reviewers read surrounding files from the tree you run
+in, which may not be the PR's. Add `--worktree` (with an explicit number, `--scope pr:<n>`) to
+review from a detached worktree on the PR head instead:
+
+```sh
+aeview run --scope pr:62 --worktree --post-comments
+```
+
+aeview fetches `pull/<n>/head` from `origin`, then creates `~/.aeview/worktrees/<repo>-pr-<n>`, or
+moves it to the latest head if it already exists. The whole run (reviewer discovery,
+`.aeviewignore`, `DEDUPLICATION.md`, and the harnesses) happens inside it, so a PR that changes a
+reviewer is reviewed by its own version. Your checkout is untouched. Each PR gets one worktree,
+reused by every run and never deleted (remove it with `git worktree remove`), so `aeview resume`
+re-runs from the same directory. A later run of that PR moves the worktree forward, so resuming an
+older run reads the newer files. `--worktree` assumes `origin` hosts the PR; `--dry-run` still
+creates or refreshes the worktree.
+
 ### Posting the review to a PR
 
 With `--scope pr`, add `--post-comments` to publish the merged review onto the PR on GitHub (via
@@ -429,7 +448,7 @@ are camelCase; the JSON run artifacts (`report.json`, `review.json`) use snake_c
 | `aeview version` | Print the version. |
 
 Common `run` flags: `--scope`, `--reviewers`, `--include-dirty`, `--allow-conflicts`,
-`--post-comments` (with `--scope pr`), `--dry-run`, `--json`. Most commands accept `--json` for
+`--post-comments` (with `--scope pr`), `--worktree` (with `--scope pr:<n>`), `--dry-run`, `--json`. Most commands accept `--json` for
 machine-readable output.
 
 ## The report & exit codes

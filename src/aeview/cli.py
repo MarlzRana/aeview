@@ -90,6 +90,7 @@ from .schema import (
 )
 from .scope import ResolvedScope, ScopeError, parse_scope, repo_root
 from .scope import resolve as resolve_scope
+from .worktree import prepare_pr_worktree
 
 app = typer.Typer(
     name="aeview",
@@ -196,6 +197,15 @@ def run(
             "per run, via `gh`). Needs an open PR and authenticated `gh`.",
         ),
     ] = False,
+    worktree: Annotated[
+        bool,
+        typer.Option(
+            "--worktree",
+            help="Only with --scope pr:<n>: review from a per-PR worktree on the PR head "
+            "(~/.aeview/worktrees/<repo>-pr-<n>, reused and kept), so reviewers read the "
+            "PR's files.",
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option(
@@ -212,6 +222,11 @@ def run(
         names = _split_reviewers(reviewers)
         stype, value = parse_scope(scope)
         _validate_post_comments(post_comments, stype)
+        worktree_sha: str | None = None
+        if worktree:
+            number = _worktree_pr_number(stype, value)
+            cwd, worktree_sha = prepare_pr_worktree(cwd, number)
+            typer.echo(f"aeview: reviewing PR #{number} from worktree {cwd}", err=True)
         patch_text = _read_patch(value) if stype == "patch" else None
         plan = _plan_run(
             names,
@@ -239,6 +254,14 @@ def run(
 
     if plan.notice:
         typer.echo(f"aeview: {plan.notice}", err=True)
+    if worktree_sha and plan.bundle.head_sha and plan.bundle.head_sha != worktree_sha:
+        # A push landed between the worktree fetch and the diff: the diff (and any posted comments)
+        # is the newer head, while reviewers read files at the older one.
+        typer.echo(
+            f"aeview: the PR head moved to {plan.bundle.head_sha[:12]} after the worktree was "
+            f"checked out at {worktree_sha[:12]}; re-run to review the latest files",
+            err=True,
+        )
     if plan.ignored:  # surface what .aeviewignore dropped — never silently
         typer.echo(f"aeview: excluded {len(plan.ignored)} file(s) via .aeviewignore", err=True)
     if plan.auto_activated:  # surface which reviewers the changed paths pulled in — never silently
@@ -334,6 +357,15 @@ def _validate_post_comments(post_comments: bool, stype: str) -> None:
             "Re-run with --scope pr to post the panel's review to that PR on GitHub, "
             "or drop --post-comments."
         )
+
+
+def _worktree_pr_number(stype: str, value: str | None) -> str:
+    if stype != "pr" or not value or not value.isdigit():
+        raise ScopeError(
+            "--worktree needs an explicit PR number: --scope pr:<n>. "
+            "Drop --worktree to review from the current checkout."
+        )
+    return value
 
 
 def _sweep_stale_progress(target: PrTarget, cwd: Path) -> None:
