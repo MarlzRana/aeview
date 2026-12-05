@@ -358,9 +358,9 @@ class PrPost(BaseModel):
     review_url: str | None = None
 
 
-class WorktreeLeaseHolder(BaseModel):
-    """The holder of a `--worktree` review worktree's lease, in `<worktree>.lock`. `token` tells two
-    leases taken by one process (or a reused pid) apart; `run_id` is None for a dry run."""
+class WorktreeLockHolder(BaseModel):
+    """Who holds a `--worktree` review worktree's lock, in `<worktree>.lock` (for a second run's
+    error message; the flock itself is the lock). `run_id` is None for a dry run."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -368,8 +368,6 @@ class WorktreeLeaseHolder(BaseModel):
     pid: int
     head_sha: str | None = None
     started_at: str
-    expires_at: float  # epoch seconds
-    token: str
 
 
 class RunManifest(BaseModel):

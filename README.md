@@ -174,14 +174,12 @@ disabled for the checkout (LFS files stay pointer files).
   the run stops with an error before reviewing; re-run it.
 - **One worktree per PR, reused and never deleted.** Remove it with `git worktree remove`, and its
   fetched head with `git update-ref -d refs/aeview/pr/<n>`.
-- **A run leases the worktree** from before the refresh until it exits, in `<repo>-pr-<n>.lock` next
-  to it (outside the tree, so reviewers never see it). A second run of the same PR stops with an
-  error naming the run that holds it, rather than moving the tree under that run. The holder renews
-  the 10-minute lease as it runs. If its process is gone (e.g. killed), the next run takes the
-  lease over at once; if it's alive but hung past expiry, the next run can take it over then. A run
-  whose lease was taken over that way fails (exit `2`) without saving or posting its review, since
-  its reviewers may have read the other run's files.
-- **`aeview resume`** of a `--worktree` run takes the same lease and moves the worktree back to the
+- **A run locks the worktree** from before the refresh until it exits, with an OS file lock on
+  `<repo>-pr-<n>.lock` next to it (outside the tree, so reviewers never see it). A second run of the
+  same PR stops at once with an error naming the run that holds it, rather than moving the tree
+  under that run. The OS releases the lock whenever the holder's process ends, even if it's killed,
+  so it can't go stale; a hung run holds it until you kill it.
+- **`aeview resume`** of a `--worktree` run takes the same lock and moves the worktree back to the
   commit that run reviewed, so a later run of the PR can't change what the resumed reviewers read.
 
 `--worktree` assumes `origin` hosts the PR, and `--dry-run` still creates or refreshes the worktree.

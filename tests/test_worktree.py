@@ -4,21 +4,21 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from aeview import worktree
 from aeview.cli import app
 from aeview.config import runs_dir
 from aeview.runstore import RunStore
-from aeview.schema import WorktreeLeaseHolder
+from aeview.schema import WorktreeLockHolder
 from aeview.scope import ScopeError
 from aeview.worktree import (
     WorktreeBusyError,
-    acquire_lease,
+    acquire_lock,
     pr_worktree_path,
     prepare_pr_worktree,
     worktrees_dir,
@@ -48,8 +48,13 @@ def push_pr_head(repo: Path) -> str:
 
 
 def prepare(cwd: Path, number: str) -> tuple[Path, str]:
-    with acquire_lease(pr_worktree_path(cwd, number), number, None) as lease:
-        return prepare_pr_worktree(cwd, number, lease)
+    with acquire_lock(pr_worktree_path(cwd, number), number, None) as lock:
+        return prepare_pr_worktree(cwd, number, lock)
+
+
+def assert_lock_free(number: str = "7") -> None:
+    with acquire_lock(worktrees_dir() / f"repo-pr-{number}", number, None):
+        pass
 
 
 def wt_head(wt: Path) -> str:
@@ -380,7 +385,7 @@ def test_run_worktree_refuses_when_the_pr_head_moved(
     assert "PR #7's head on GitHub (deadbeefcafe) isn't the commit fetched" in result.stderr
     assert not gh_log.exists()  # no `gh api` call: neither progress comment nor review
     assert not any(runs_dir().iterdir())
-    assert lock_path().read_text() == ""  # released on the error exit too
+    assert_lock_free()  # released on the error exit too
 
 
 def test_run_worktree_refuses_an_unconfirmed_pr_head(
@@ -395,7 +400,7 @@ def test_run_worktree_refuses_an_unconfirmed_pr_head(
     assert result.exit_code == 2
     assert "couldn't confirm PR #7's head with gh" in result.stderr
     assert not any(runs_dir().iterdir())
-    assert lock_path().read_text() == ""  # released on the error exit too
+    assert_lock_free()  # released on the error exit too
 
 
 def test_run_worktree_normalizes_the_pr_number(aeview_home, pr_repo, stub_gh, monkeypatch):
@@ -461,36 +466,51 @@ def test_resume_of_a_worktree_run_reruns_from_the_worktree(
     assert cwds and set(cwds) == {str(worktrees_dir() / "repo-pr-7")}
 
 
-# --- the worktree lease -------------------------------------------------------------------
+# --- the worktree lock --------------------------------------------------------------------
 
 
 def lock_path() -> Path:
     return worktrees_dir() / "repo-pr-7.lock"
 
 
-def plant_lease(
-    *,
-    pid: int,
-    expires_in: float,
-    run_id: str | None = "a" * 36,
-    head_sha: str | None = "b" * 40,
-) -> None:
+def hold_in_another_process(
+    *, run_id: str | None = "a" * 36, head_sha: str | None = "b" * 40
+) -> subprocess.Popen:
+    """Hold PR #7's worktree lock from a child process (as another aeview run would) until it's
+    killed; returns once the lock is held."""
     lock_path().parent.mkdir(parents=True, exist_ok=True)
-    holder = WorktreeLeaseHolder(
-        run_id=run_id,
-        pid=pid,
-        head_sha=head_sha,
-        started_at="2026-12-05T00:00:00Z",
-        expires_at=time.time() + expires_in,
-        token="someone-else",
+    holder = WorktreeLockHolder(
+        run_id=run_id, pid=0, head_sha=head_sha, started_at="2026-12-05T00:00:00Z"
     )
-    lock_path().write_text(holder.model_dump_json())
+    script = (
+        "import fcntl, sys, time\n"
+        "fh = open(sys.argv[1], 'a+')\n"
+        "fcntl.flock(fh.fileno(), fcntl.LOCK_EX)\n"
+        "fh.seek(0); fh.truncate(); fh.write(sys.argv[2]); fh.flush()\n"
+        "print('held', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(lock_path()), holder.model_dump_json()],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None and proc.stdout.readline() == "held\n"
+    return proc
 
 
-def dead_pid() -> int:
-    proc = subprocess.Popen(["true"])
-    proc.wait()
-    return proc.pid
+@pytest.fixture
+def holder():
+    procs: list[subprocess.Popen] = []
+
+    def start(**kwargs) -> subprocess.Popen:
+        procs.append(hold_in_another_process(**kwargs))
+        return procs[-1]
+
+    yield start
+    for proc in procs:
+        proc.kill()
+        proc.wait()
 
 
 def run_worktree(*extra: str):
@@ -499,7 +519,7 @@ def run_worktree(*extra: str):
     )
 
 
-def test_the_lease_lives_beside_the_worktree_and_is_released(
+def test_the_lock_lives_beside_the_worktree_and_is_released(
     aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
 ):
     monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
@@ -507,59 +527,53 @@ def test_the_lease_lives_beside_the_worktree_and_is_released(
     result = run_worktree("--json")
     assert result.exit_code == 1, result.output
     wt = worktrees_dir() / "repo-pr-7"
-    assert git(wt, "status", "--porcelain", "--ignored") == ""  # reviewers never see the lease
-    assert lock_path().exists() and lock_path().read_text() == ""  # released, file kept
+    assert git(wt, "status", "--porcelain", "--ignored") == ""  # reviewers never see the lock
+    with acquire_lock(wt, "7", None):  # released: free to take again
+        pass
 
 
-def test_a_live_lease_refuses_a_second_run_of_the_pr(aeview_home, pr_repo, stub_gh, monkeypatch):
-    plant_lease(pid=os.getppid(), expires_in=60)
+def test_a_held_lock_refuses_a_second_run_of_the_pr(
+    aeview_home, pr_repo, stub_gh, monkeypatch, holder
+):
+    proc = holder()
     monkeypatch.chdir(pr_repo)
+    started = time.monotonic()
     result = run_worktree("--dry-run")
+    assert time.monotonic() - started < 5  # fails fast, never waits for the holder
     assert result.exit_code == 2
     assert (
-        "PR #7's worktree is in use by run aaaaaaaa (pid "
-        f"{os.getppid()}, reviewing bbbbbbbbbbbb); wait with `aeview status {'a' * 36} --wait`"
+        "PR #7's worktree is in use by run aaaaaaaa (pid 0, reviewing bbbbbbbbbbbb); "
+        f"wait with `aeview status {'a' * 36} --wait`"
     ) in result.stderr
     assert not (worktrees_dir() / "repo-pr-7").exists()  # the holder's tree was never touched
+    assert proc.poll() is None
 
 
-def test_a_dry_runs_lease_names_no_run(aeview_home, pr_repo, stub_gh, monkeypatch):
-    plant_lease(pid=os.getppid(), expires_in=60, run_id=None, head_sha=None)
+def test_a_dry_runs_lock_names_no_run(aeview_home, pr_repo, stub_gh, monkeypatch, holder):
+    holder(run_id=None, head_sha=None)
     monkeypatch.chdir(pr_repo)
     result = run_worktree("--dry-run")
     assert result.exit_code == 2
-    assert f"in use by another aeview (pid {os.getppid()}, preparing it)" in result.stderr
+    assert "in use by another aeview (pid 0, preparing it)" in result.stderr
 
 
-def test_a_tree_mid_checkout_reads_busy_without_waiting(aeview_home, pr_repo):
-    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
-    with lease.fenced("c" * 40):  # the holder is moving the tree right now
-        started = time.monotonic()
-        with pytest.raises(WorktreeBusyError, match="being checked out by another aeview"):
-            acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
-        assert time.monotonic() - started < 1
-    lease.release()
+def test_a_holder_caught_mid_write_still_reads_busy(aeview_home):
+    with acquire_lock(worktrees_dir() / "repo-pr-7", "7", None) as lock:
+        lock._fh.seek(0)
+        lock._fh.truncate()
+        lock._fh.write('{"run_id": "a')
+        lock._fh.flush()
+        with pytest.raises(WorktreeBusyError, match="in use by another aeview; wait for it"):
+            acquire_lock(worktrees_dir() / "repo-pr-7", "7", None)
 
 
-def test_a_momentary_renewal_lock_isnt_read_as_busy(aeview_home):
-    # The holder's heartbeat takes the lease file's flock for a moment every renewal.
-    import fcntl
-    import threading
-
-    lock_path().parent.mkdir(parents=True)
-    fh = lock_path().open("a+")
-    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-    threading.Timer(0.06, lambda: fcntl.flock(fh.fileno(), fcntl.LOCK_UN)).start()
-    try:
-        acquire_lease(worktrees_dir() / "repo-pr-7", "7", None).release()
-    finally:
-        fh.close()
-
-
-def test_a_torn_lease_file_is_taken_over(aeview_home):
-    lock_path().parent.mkdir(parents=True)
-    lock_path().write_text('{"run_id": "a')  # a write cut short by SIGKILL
-    acquire_lease(worktrees_dir() / "repo-pr-7", "7", None).release()
+def test_a_killed_holders_lock_is_free_at_once(aeview_home, pr_repo, stub_gh, monkeypatch, holder):
+    proc = holder()
+    proc.kill()  # SIGKILL: no cleanup ran, yet the kernel dropped its lock
+    proc.wait()
+    monkeypatch.chdir(pr_repo)
+    result = run_worktree("--dry-run")
+    assert result.exit_code == 0, result.output
 
 
 def test_run_worktree_fetch_failure_exits_cleanly(aeview_home, pr_repo, stub_gh, monkeypatch):
@@ -570,98 +584,16 @@ def test_run_worktree_fetch_failure_exits_cleanly(aeview_home, pr_repo, stub_gh,
     assert result.exit_code == 2
     assert "couldn't fetch PR #8's head from origin" in result.stderr
     assert not any(runs_dir().iterdir())
-    assert (worktrees_dir() / "repo-pr-8.lock").read_text() == ""
+    with acquire_lock(worktrees_dir() / "repo-pr-8", "8", None):  # released on the error exit
+        pass
 
 
-@pytest.mark.parametrize(
-    ("pid", "expires_in"),
-    [(os.getppid(), -1), (None, 60)],
-    ids=["expired-but-alive", "holder-dead"],
-)
-def test_an_expired_or_orphaned_lease_is_taken_over(
-    aeview_home, pr_repo, stub_gh, monkeypatch, pid, expires_in
-):
-    plant_lease(pid=pid or dead_pid(), expires_in=expires_in)
-    monkeypatch.chdir(pr_repo)
-    result = run_worktree("--dry-run")
-    assert result.exit_code == 0, result.output
-
-
-def test_the_heartbeat_renews_the_lease(aeview_home, pr_repo, monkeypatch):
-    monkeypatch.setattr(worktree, "LEASE_TTL_SECONDS", 0.3)
-    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
-    first = lease.holder.expires_at
-    time.sleep(0.5)
-    renewed = WorktreeLeaseHolder.model_validate_json(lock_path().read_text())
-    assert renewed.token == lease.holder.token and renewed.expires_at > first
-    lease.release()
-    assert lock_path().read_text() == ""
-
-
-def test_a_taken_over_lease_cant_move_the_tree_and_is_left_alone(aeview_home, pr_repo):
-    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
-    plant_lease(pid=os.getppid(), expires_in=60)  # another run took it after we stalled
-    with pytest.raises(WorktreeBusyError, match="stalled past its worktree lease"):
-        prepare_pr_worktree(pr_repo, "7", lease)
-    assert lease.lost
-    assert not (worktrees_dir() / "repo-pr-7").exists()  # the new holder's tree is untouched
-    lease.release()
-    assert WorktreeLeaseHolder.model_validate_json(lock_path().read_text()).token == "someone-else"
-    with pytest.raises(WorktreeBusyError):
-        acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
-
-
-def test_a_failing_heartbeat_marks_the_lease_lost(aeview_home, monkeypatch):
-    monkeypatch.setattr(worktree, "LEASE_TTL_SECONDS", 0.15)
-    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
-
-    def broken(path):
-        raise OSError("disk gone")
-
-    monkeypatch.setattr(worktree, "_locked", broken)
-    time.sleep(0.3)
-    assert lease.lost
-
-
-def test_release_racing_the_heartbeat_isnt_reported_as_lost(aeview_home, monkeypatch):
-    monkeypatch.setattr(worktree, "LEASE_TTL_SECONDS", 0.003)  # renewing ~every millisecond
-    for _ in range(20):
-        lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
-        time.sleep(0.005)
-        lease.release()
-        assert not lease.lost
-
-
-def test_a_run_whose_lease_was_taken_over_fails_without_saving_or_posting(
-    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, tmp_path
-):
-    # The run stalls past its lease mid-review and another run takes the worktree over: its findings
-    # may be about the other run's files, so it must not save a report or post a review.
-    from aeview.harness import claude_code
-
-    real_query = claude_code.query
-
-    def query(*, prompt, options, transport=None):
-        plant_lease(pid=os.getppid(), expires_in=600)  # the takeover, while reviewers run
-        return real_query(prompt=prompt, options=options, transport=transport)
-
-    monkeypatch.setattr(claude_code, "query", query)
-    gh_log = tmp_path / "gh.jsonl"
-    monkeypatch.setenv("AEVIEW_GH_LOG", str(gh_log))
-    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
-    monkeypatch.chdir(pr_repo)
-    result = run_worktree("--post-comments")
-    assert result.exit_code == 2, result.output
-    assert "stalled past its worktree lease" in result.stderr
-    assert "no report was saved or posted" in result.stderr
-    [run_dir] = runs_dir().iterdir()
-    store = RunStore(run_dir.name)
-    assert store.read_manifest().overall == "failed"
-    assert not (run_dir / "report.json").exists()
-    posts = [json.loads(line) for line in gh_log.read_text().splitlines()]
-    assert not any(p["endpoint"].endswith("/reviews") for p in posts)  # only the progress comment
-    # The new holder's lease is left alone.
-    assert WorktreeLeaseHolder.model_validate_json(lock_path().read_text()).token == "someone-else"
+def test_the_lock_records_the_head_its_holder_reviews(aeview_home, pr_repo):
+    wt = pr_worktree_path(pr_repo, "7")
+    with acquire_lock(wt, "7", "r" * 36) as lock:
+        _, sha = prepare_pr_worktree(pr_repo, "7", lock)
+        recorded = WorktreeLockHolder.model_validate_json(lock_path().read_text())
+    assert (recorded.run_id, recorded.pid, recorded.head_sha) == ("r" * 36, os.getpid(), sha)
 
 
 def _worktree_run_with_a_failed_review(pr_repo, monkeypatch) -> RunStore:
@@ -676,11 +608,11 @@ def _worktree_run_with_a_failed_review(pr_repo, monkeypatch) -> RunStore:
 
 
 def test_resume_refuses_a_busy_worktree_without_taking_the_run(
-    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, holder
 ):
     store = _worktree_run_with_a_failed_review(pr_repo, monkeypatch)
     before = store.read_manifest().overall
-    plant_lease(pid=os.getppid(), expires_in=60)
+    holder()
     resumed = CliRunner().invoke(app, ["resume", store.run_id])
     assert resumed.exit_code == 2
     assert "PR #7's worktree is in use by run" in resumed.stderr
@@ -701,11 +633,11 @@ def test_resume_repins_the_worktree_to_the_reviewed_commit(
 
     from aeview.harness import claude_code
 
-    held: list[WorktreeLeaseHolder] = []
+    held: list[WorktreeLockHolder] = []
     real_query = claude_code.query
 
     def query(*, prompt, options, transport=None):
-        held.append(WorktreeLeaseHolder.model_validate_json(lock_path().read_text()))
+        held.append(WorktreeLockHolder.model_validate_json(lock_path().read_text()))
         return real_query(prompt=prompt, options=options, transport=transport)
 
     monkeypatch.setattr(claude_code, "query", query)
@@ -715,7 +647,7 @@ def test_resume_repins_the_worktree_to_the_reviewed_commit(
     assert (wt / "pr_file.py").read_text() == "x = 1\n"
     # Held by this resume, on the reviewed commit, while its reviewers run; released after.
     assert held and {(h.run_id, h.head_sha) for h in held} == {(store.run_id, reviewed)}
-    assert lock_path().read_text() == ""
+    assert_lock_free()
 
 
 def test_resume_only_ever_resets_aeviews_own_worktree_path(
@@ -802,4 +734,4 @@ def test_resume_refuses_and_releases_when_the_repin_fails(
     assert resumed.exit_code == 2
     assert f"cannot resume run '{store.run_id}'" in resumed.stderr
     assert store.read_manifest().overall == before
-    assert lock_path().read_text() == ""
+    assert_lock_free()

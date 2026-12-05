@@ -5,23 +5,19 @@ detached worktree on the PR head gives them the PR's real files without touching
 checkout. One worktree per (repo, PR), reused and refreshed on every run, never deleted — so a
 `resume` (which re-runs from the recorded cwd) still finds it.
 
-Runs of the same PR share that one tree, so a run holds a lease on it (`<worktree>.lock`, beside
-the tree so reviewers never see it and `git clean` never touches it) from before the refresh until
-it exits: another run can't move the tree under it. The holder renews the lease on a heartbeat; a
-lease that has expired (a hung or suspended holder) or whose holder process is gone is free. A run
-that finds its lease taken over that way fails instead of saving or posting its review.
+Runs of the same PR share that one tree, so a run holds an exclusive lock on it
+(`<worktree>.lock`, beside the tree so reviewers never see it and `git clean` never touches it)
+from before the refresh until it exits: another run can't move the tree under it. It's an OS file
+lock, so the kernel drops it whenever the holder's process ends, however it ends — it can't go
+stale.
 """
 
 from __future__ import annotations
 
-import contextlib
 import fcntl
 import os
-import secrets
-import threading
-import time
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
@@ -29,8 +25,8 @@ from pydantic import ValidationError
 
 from .config import aeview_home
 from .process import run_sync
-from .runstore import now_iso, pid_alive
-from .schema import WorktreeLeaseHolder
+from .runstore import now_iso
+from .schema import WorktreeLockHolder
 from .scope import ScopeError, repo_root
 
 _COMMON_DIR = ("rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -56,10 +52,6 @@ _SAFE_GIT = (
     "-c",
     "core.sparseCheckoutCone=false",
 )
-# Generous on purpose: a killed holder is taken over at once (its pid is gone), so expiry only
-# bounds how long a hung-but-alive holder can block the PR; the heartbeat renews well within it.
-LEASE_TTL_SECONDS = 600.0
-_ACQUIRE_TRIES = 4  # x 50 ms: rides out a renewal, not a checkout
 
 
 def worktrees_dir() -> Path:
@@ -71,8 +63,8 @@ def pr_worktree_path(cwd: Path, number: str) -> Path:
     return _locate(cwd, number).wt
 
 
-def prepare_pr_worktree(cwd: Path, number: str, lease: WorktreeLease) -> tuple[Path, str]:
-    """Create or refresh `~/.aeview/worktrees/<repo>-pr-<n>` on PR #n's head under `lease` (this
+def prepare_pr_worktree(cwd: Path, number: str, lock: WorktreeLock) -> tuple[Path, str]:
+    """Create or refresh `~/.aeview/worktrees/<repo>-pr-<n>` on PR #n's head, holding `lock` (this
     worktree's); return its path and the checked-out commit."""
     loc = _locate(cwd, number)
     root, wt = loc.root, loc.wt
@@ -99,21 +91,20 @@ def prepare_pr_worktree(cwd: Path, number: str, lease: WorktreeLease) -> tuple[P
             f"({fetch.stderr.strip() or 'git fetch failed'}). It assumes origin hosts the PR."
         )
     sha = _git(["rev-parse", f"{ref}^{{commit}}"], root).strip()
-    with lease.fenced(sha):
-        if wt.exists():
-            _move_to(wt, sha, root=root, common=loc.common)
-        else:
-            wt.parent.mkdir(parents=True, exist_ok=True)
-            # --force replaces a registered-but-deleted copy of this path (and only it; `worktree
-            # prune` would also forget the user's other missing worktrees, e.g. on an unmounted
-            # volume).
-            _git(["worktree", "add", "--quiet", "--force", "--detach", str(wt), sha], root)
+    if wt.exists():
+        _move_to(wt, sha, root=root, common=loc.common)
+    else:
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        # --force replaces a registered-but-deleted copy of this path (and only it; `worktree
+        # prune` would also forget the user's other missing worktrees, e.g. on an unmounted volume).
+        _git(["worktree", "add", "--quiet", "--force", "--detach", str(wt), sha], root)
+    lock.set_head(sha)
     return wt, sha
 
 
-def repin_worktree(wt: Path, number: str, sha: str, lease: WorktreeLease) -> None:
+def repin_worktree(wt: Path, number: str, sha: str, lock: WorktreeLock) -> None:
     """Move PR #n's existing review worktree back to `sha` (a resume's reviewed commit, which a
-    later run may have moved it off) under `lease` (this worktree's)."""
+    later run may have moved it off), holding `lock` (this worktree's)."""
     # `wt` comes from run.json, which may be damaged: only ever reset aeview's own path for this
     # PR (the ownership check below can't tell one linked worktree of a repo from another).
     if wt.parent != worktrees_dir() or not wt.name.endswith(f"-pr-{number}"):
@@ -121,11 +112,11 @@ def repin_worktree(wt: Path, number: str, sha: str, lease: WorktreeLease) -> Non
     res = run_sync(["git", *_COMMON_DIR], cwd=wt)
     if res.returncode != 0:
         raise ScopeError(f"{wt} isn't a git worktree any more; re-run the review instead")
-    with lease.fenced(sha):
-        _move_to(wt, sha, root=wt, common=Path(res.stdout.strip()).resolve())
+    _move_to(wt, sha, root=wt, common=Path(res.stdout.strip()).resolve())
+    lock.set_head(sha)
 
 
-# --- the lease ---------------------------------------------------------------------------
+# --- the lock ----------------------------------------------------------------------------
 
 
 class WorktreeBusyError(ScopeError):
@@ -133,126 +124,62 @@ class WorktreeBusyError(ScopeError):
 
 
 @dataclass(slots=True)
-class WorktreeLease:
-    """A held lease on one review worktree (from `acquire_lease`), renewed by a daemon thread until
-    `release()` or the end of a `with` block. `lost` means it lapsed mid-run (a stalled heartbeat,
-    so another run may have taken the tree over)."""
+class WorktreeLock:
+    """A held exclusive lock on one review worktree (from `acquire_lock`), until `release()` or the
+    end of a `with` block. The file also says who holds it, for a second run's error message."""
 
-    path: Path
-    holder: WorktreeLeaseHolder
-    lost: bool = False
-    _stop: threading.Event = field(default_factory=threading.Event)
-    _thread: threading.Thread | None = None
+    holder: WorktreeLockHolder
+    _fh: IO[str]
 
-    def __post_init__(self) -> None:
-        self._thread = threading.Thread(
-            target=self._heartbeat, name=f"aeview-lease-{self.path.stem}", daemon=True
-        )
-        self._thread.start()
+    def set_head(self, sha: str) -> None:
+        self.holder.head_sha = sha
+        self._record()
 
-    def __enter__(self) -> WorktreeLease:
+    def _record(self) -> None:
+        self._fh.seek(0)
+        self._fh.truncate()
+        self._fh.write(self.holder.model_dump_json())
+        self._fh.flush()
+
+    def release(self) -> None:
+        if not self._fh.closed:
+            self._fh.close()  # closing the file drops the flock
+
+    def __enter__(self) -> WorktreeLock:
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.release()
 
-    @contextlib.contextmanager
-    def fenced(self, head_sha: str) -> Iterator[None]:
-        """Run a change to the tree under the lease file's flock, only while the lease is still
-        ours: a run that stalled past expiry must not move the tree under the run that took over.
-        Records `head_sha` as what the holder is now reviewing."""
-        with _locked(self.path) as fh:
-            if not self._is_ours(_read(fh)):
-                self._lose()
-                raise WorktreeBusyError(
-                    "this run stalled past its worktree lease and another run took it over; re-run"
-                )
-            yield
-            self.holder.head_sha = head_sha
-            self._extend(fh)
 
-    def still_held(self) -> bool:
-        """Whether the lease is still ours now (read under the flock, not just the heartbeat's last
-        word): a stalled run checks this before saving or posting what its reviewers found."""
-        with _locked(self.path) as fh:
-            if not self.lost and self._is_ours(_read(fh)):
-                return True
-        self._lose()
-        return False
-
-    def release(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join()  # so a renewal in flight can't misread the cleared file as a loss
-        with _locked(self.path) as fh:
-            if self._is_ours(_read(fh)):
-                _write(fh, None)
-
-    def _heartbeat(self) -> None:
-        while not self._stop.wait(LEASE_TTL_SECONDS / 3):
-            try:
-                with _locked(self.path) as fh:
-                    if self._stop.is_set():
-                        return
-                    if not self._is_ours(_read(fh)):
-                        self._lose()
-                        return
-                    self._extend(fh)
-            except OSError:
-                self._lose()  # can't renew, so the lease will lapse: say so rather than go quiet
-                return
-
-    def _extend(self, fh: IO[str]) -> None:
-        self.holder.expires_at = time.time() + LEASE_TTL_SECONDS
-        _write(fh, self.holder)
-
-    def _lose(self) -> None:
-        self.lost = True
-        self._stop.set()
-
-    def _is_ours(self, current: WorktreeLeaseHolder | None) -> bool:
-        return current is not None and current.token == self.holder.token
-
-
-def acquire_lease(wt: Path, number: str, run_id: str | None) -> WorktreeLease:
-    """Take PR #n's worktree lease, or raise WorktreeBusyError naming the live holder."""
+def acquire_lock(wt: Path, number: str, run_id: str | None) -> WorktreeLock:
+    """Take PR #n's worktree lock, or raise WorktreeBusyError naming the run that holds it. Never
+    waits: a second run says the tree is busy rather than hang until the first finishes."""
     path = wt.with_name(f"{wt.name}.lock")
     path.parent.mkdir(parents=True, exist_ok=True)
-    holder = WorktreeLeaseHolder(
-        run_id=run_id,
-        pid=os.getpid(),
-        started_at=now_iso(),
-        expires_at=time.time() + LEASE_TTL_SECONDS,
-        token=secrets.token_hex(8),
-    )
-    # Non-blocking, so a second run says the tree is busy rather than hang through the holder's
-    # whole (possibly long) checkout; retried briefly so the holder's momentary renewal lock
-    # doesn't read as a checkout.
-    for _ in range(_ACQUIRE_TRIES):
-        if _claim(path, number, holder):
-            return WorktreeLease(path, holder)
-        time.sleep(0.05)
-    raise WorktreeBusyError(
-        f"PR #{number}'s worktree is being checked out by another aeview right now; "
-        "wait for it to finish, then re-run"
-    )
-
-
-def _claim(path: Path, number: str, holder: WorktreeLeaseHolder) -> bool:
-    """Write `holder` as the lease's holder unless a live one has it (WorktreeBusyError); False if
-    the lease file's flock is held right now."""
+    # Never unlinked: a holder locks the inode it opened, so replacing the file would let a second
+    # run lock a different inode at the same path. Not inherited by harness subprocesses (Python
+    # opens files non-inheritable), so it can't outlive this process.
+    fh = path.open("a+", encoding="utf-8")
     try:
-        with _locked(path, block=False) as fh:
-            current = _read(fh)
-            if current is not None and current.expires_at > time.time() and pid_alive(current.pid):
-                raise WorktreeBusyError(_busy_message(number, current))
-            _write(fh, holder)
-    except BlockingIOError:
-        return False
-    return True
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        fh.seek(0)
+        current = fh.read()
+        fh.close()
+        raise WorktreeBusyError(_busy_message(number, current)) from exc
+    lock = WorktreeLock(
+        WorktreeLockHolder(run_id=run_id, pid=os.getpid(), started_at=now_iso()), fh
+    )
+    lock._record()
+    return lock
 
 
-def _busy_message(number: str, holder: WorktreeLeaseHolder) -> str:
+def _busy_message(number: str, recorded: str) -> str:
+    try:
+        holder = WorktreeLockHolder.model_validate_json(recorded)
+    except ValidationError:  # caught mid-write: still busy, just unnamed
+        return f"PR #{number}'s worktree is in use by another aeview; wait for it, then re-run"
     what = f"reviewing {holder.head_sha[:12]}" if holder.head_sha else "preparing it"
     if holder.run_id:
         return (
@@ -263,35 +190,6 @@ def _busy_message(number: str, holder: WorktreeLeaseHolder) -> str:
         f"PR #{number}'s worktree is in use by another aeview (pid {holder.pid}, {what}); "
         "wait for it to finish, then re-run"
     )
-
-
-@contextlib.contextmanager
-def _locked(path: Path, block: bool = True) -> Iterator[IO[str]]:
-    # Every read and write of the lease happens under this flock, so the in-place rewrite can't be
-    # read half-written. A write torn by SIGKILL parses as no lease, which is right for a dead
-    # holder. The file is never unlinked (that would race the flock on a replaced inode).
-    with path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX if block else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            yield fh
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-
-def _read(fh: IO[str]) -> WorktreeLeaseHolder | None:
-    fh.seek(0)
-    try:
-        return WorktreeLeaseHolder.model_validate_json(fh.read())
-    except ValidationError:
-        return None  # empty (released), torn, or foreign: no live holder
-
-
-def _write(fh: IO[str], holder: WorktreeLeaseHolder | None) -> None:
-    fh.seek(0)
-    fh.truncate()
-    if holder is not None:
-        fh.write(holder.model_dump_json())
-    fh.flush()
 
 
 # --- git ---------------------------------------------------------------------------------
