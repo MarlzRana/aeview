@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TypeGuard
 from urllib.parse import unquote, urlsplit
 
-from .schema import GIT_URL_PREFIXES
+from .schema import GIT_URL_PREFIXES, url_carries_secrets
 from .schema import LockSourceType as SourceType
 
 _GITHUB_HOST = "github.com"
@@ -80,8 +80,7 @@ def _split_fragment(text: str) -> tuple[str, str | None, str | None]:
 
 
 def _reject_credentials(url: str) -> None:
-    parts = urlsplit(url)
-    if parts.username or parts.password or parts.query:
+    if url_carries_secrets(url):
         raise SourceError(
             "a source URL must not carry credentials or a query string (it is recorded in a "
             "lock file you may commit); configure a git credential helper or SSH instead"
@@ -158,8 +157,7 @@ def parse_source(raw: str, cwd: Path) -> ParsedSource:
     if base.startswith("https://"):
         return _parse_https(base, ref, selector)
     if base.startswith(GIT_URL_PREFIXES):  # https:// was handled above
-        if base.startswith("ssh://") and urlsplit(base).password:
-            raise SourceError("an ssh:// source URL must not carry a password")
+        _reject_credentials(base)
         return ParsedSource(type="git", url=base, display=base, ref=ref, selector=selector)
     if _SHORTHAND.fullmatch(base) and not base.startswith("."):
         owner, repo, *rest = base.split("/")

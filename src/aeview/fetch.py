@@ -77,25 +77,30 @@ class Remote:
 
 
 @functools.cache
-def _user_ssh_command() -> bool:
-    """Whether the user configured how git runs ssh (env or `core.sshCommand`): then theirs wins."""
-    if "GIT_SSH_COMMAND" in os.environ or "GIT_SSH" in os.environ:
-        return True
+def _configured_ssh_command() -> str | None:
+    """`core.sshCommand` as the caller's git sees it (repo-local config included). It's read here
+    because the temp checkout has no access to that repo's config."""
     res = run_sync(["git", "config", "--get", "core.sshCommand"], timeout=10)
-    return res.returncode == 0 and bool(res.stdout.strip())
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip() or None
 
 
 def _git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _REPO_LOCAL_ENV} | _GIT_ENV
-    if not _user_ssh_command():
-        # GIT_TERMINAL_PROMPT only silences git's own prompts; BatchMode stops ssh's (host-key
-        # confirmation, key passphrase) so the SSH fallback fails fast instead of hanging.
-        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+    if "GIT_SSH_COMMAND" in os.environ or "GIT_SSH" in os.environ:
+        return env  # the user's own ssh setup wins
+    # Carry the configured command into the temp checkout; otherwise BatchMode, because
+    # GIT_TERMINAL_PROMPT only silences git's prompts, not ssh's (host key, passphrase).
+    env["GIT_SSH_COMMAND"] = _configured_ssh_command() or "ssh -o BatchMode=yes"
     return env
 
 
 def _git(args: list[str], cwd: Path | None = None) -> str:
-    res = run_sync([*_GIT, *args], cwd=cwd, timeout=GIT_TIMEOUT_S, env=_git_env())
+    try:
+        res = run_sync([*_GIT, *args], cwd=cwd, timeout=GIT_TIMEOUT_S, env=_git_env())
+    except UnicodeDecodeError as exc:  # a remote's output that isn't UTF-8
+        raise FetchError(f"git {args[0]} produced unreadable output: {exc}") from exc
     if res.returncode == TIMED_OUT:
         raise FetchError(f"git {args[0]} timed out after {GIT_TIMEOUT_S:.0f}s")
     if res.returncode != 0:
@@ -141,6 +146,8 @@ def resolve_remote(url: str, ref: str | None) -> Remote:
             continue
         commit = _pick_commit(listing, ref)
         if commit is None:
+            if ref is None:
+                raise FetchError(f"{candidate}: has no default branch (HEAD); pass #<branch>")
             raise FetchError(f"{candidate}: no branch or tag named '{ref}'")
         return Remote(url=candidate, commit=commit)
     raise FetchError("; ".join(errors))

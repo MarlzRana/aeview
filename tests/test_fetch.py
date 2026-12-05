@@ -144,25 +144,44 @@ def test_ext_transport_is_refused(tmp_path):
 
 
 def test_ssh_runs_in_batch_mode_unless_the_user_configured_ssh(monkeypatch):
-    fetch._user_ssh_command.cache_clear()
-    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
-    monkeypatch.delenv("GIT_SSH", raising=False)
     from aeview.process import ProcResult
 
+    fetch._configured_ssh_command.cache_clear()
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.delenv("GIT_SSH", raising=False)
     monkeypatch.setattr(fetch, "run_sync", lambda *a, **k: ProcResult(1, "", ""))
     assert fetch._git_env()["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
-    fetch._user_ssh_command.cache_clear()
     monkeypatch.setenv("GIT_SSH_COMMAND", "my-ssh")
     assert fetch._git_env()["GIT_SSH_COMMAND"] == "my-ssh"
-    fetch._user_ssh_command.cache_clear()
+    fetch._configured_ssh_command.cache_clear()
 
 
-def test_a_configured_core_ssh_command_is_respected(monkeypatch):
-    from aeview.process import ProcResult
-
-    fetch._user_ssh_command.cache_clear()
+def test_a_configured_core_ssh_command_is_carried_into_the_checkout(tmp_path, monkeypatch):
+    # A repo-local core.sshCommand, as the caller's git sees it, must reach the temp checkout.
+    fetch._configured_ssh_command.cache_clear()
     monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
     monkeypatch.delenv("GIT_SSH", raising=False)
-    monkeypatch.setattr(fetch, "run_sync", lambda *a, **k: ProcResult(0, "my-ssh\n", ""))
-    assert "GIT_SSH_COMMAND" not in fetch._git_env()
-    fetch._user_ssh_command.cache_clear()
+    repo = tmp_path / "caller"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "core.sshCommand", "ssh -i ~/.ssh/work_key")
+    monkeypatch.chdir(repo)
+    assert fetch._git_env()["GIT_SSH_COMMAND"] == "ssh -i ~/.ssh/work_key"
+    fetch._configured_ssh_command.cache_clear()
+
+
+def test_a_remote_without_a_default_branch_says_so(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    _git(empty, "init", "-q", "--bare")
+    with pytest.raises(FetchError, match="has no default branch"):
+        resolve_remote(f"file://{empty}", None)
+
+
+def test_undecodable_git_output_is_a_fetch_error(monkeypatch):
+    def boom(*_a, **_k):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(fetch, "run_sync", boom)
+    with pytest.raises(FetchError, match="unreadable output"):
+        resolve_remote("file:///x", None)

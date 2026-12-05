@@ -76,7 +76,8 @@ INSTALL_ERRORS = (
 # The only dot-entries aeview creates in a reviewers dir — a swap's staged copy, the dir it
 # replaced, and its record (`_Txn`) — matched exactly, so `sweep` leaves a user's own
 # `.drafts.old-2025` alone.
-_TXN_PATH = re.compile(r"\.([A-Za-z0-9_-]+)\.(tmp|old|txn)-([0-9a-f]{8})(\.json)?")
+_TXN_DIR = re.compile(r"\.(?P<name>[A-Za-z0-9_-]+)\.(?P<kind>tmp|old)-(?P<id>[0-9a-f]{8})")
+_TXN_RECORD = re.compile(r"\.(?P<name>[A-Za-z0-9_-]+)\.txn-(?P<id>[0-9a-f]{8})\.json")
 
 
 @dataclass(slots=True, frozen=True)
@@ -214,12 +215,12 @@ def sweep(scope: Scope, lock: ReviewerLock) -> None:
         return
     keep: set[str] = set()
     for child in sorted(scope.reviewers_dir.iterdir()):
-        m = _TXN_PATH.fullmatch(child.name)
-        if m is not None and m[2] == "txn" and m[4] and not _settle(_Txn(scope, m[1], m[3]), lock):
-            keep.add(m[3])  # unreadable record: touch none of that swap's dirs
+        m = _TXN_RECORD.fullmatch(child.name)
+        if m is not None and not _settle(_Txn(scope, m["name"], m["id"]), lock):
+            keep.add(m["id"])  # unreadable record: touch none of that swap's dirs
     for child in sorted(scope.reviewers_dir.iterdir()):
-        m = _TXN_PATH.fullmatch(child.name)
-        if m is not None and m[2] in ("tmp", "old") and not m[4] and m[3] not in keep:
+        m = _TXN_DIR.fullmatch(child.name)
+        if m is not None and m["id"] not in keep:
             shutil.rmtree(child, ignore_errors=True)
 
 
@@ -233,14 +234,16 @@ def _settle(txn: _Txn, lock: ReviewerLock) -> bool:
     if current == record.intended:  # committed (a restore, where intended == prior, included)
         if record.intended is not None and not txn.target.exists() and txn.staged.exists():
             os.replace(txn.staged, txn.target)  # interrupted between the two moves: finish it
-        shutil.rmtree(txn.old, ignore_errors=True)
     elif current == record.prior:  # the lock write never landed: undo the swap
         if not record.had_target:
             _discard(txn.target)
         elif txn.old.exists():  # moved aside, so whatever is in place now is the new copy
             _discard(txn.target)
             os.replace(txn.old, txn.target)
-    # Otherwise the lock was changed by hand since: keep what's in place, drop the backup.
+    elif txn.old.exists():
+        # The lock changed some other way since (a pull, a hand edit): nothing says which copy
+        # is wanted, so keep what's in place and set the replaced dir aside — never delete it.
+        os.replace(txn.old, txn.old.with_name(f".{txn.name}.recovered-{txn.id}"))
     shutil.rmtree(txn.old, ignore_errors=True)
     shutil.rmtree(txn.staged, ignore_errors=True)
     txn.record.unlink(missing_ok=True)
@@ -265,21 +268,12 @@ def _install_from(
     `override-harnesses:`. The staged copy must load exactly as `aeview run` would load it, so a
     broken upstream never replaces a working reviewer (or becomes the locked hash).
 
-    Without `force`, an existing dir is replaced only if it still matches its lock `entry` *now*
-    — planning ran before the fetch and the confirm prompt, and an editor may have saved since."""
+    Without `force`, an existing dir is replaced only if it still matches its lock `entry` at the
+    moment of the swap — planning ran before the fetch, the confirm prompt and the staging, and
+    an editor may have saved meanwhile."""
     target = _target(scope, name)
-    if not force and target.exists():
-        if entry is None:
-            raise InstallError(f"{target} appeared meanwhile (--force to overwrite)")
-        if local_state(scope, name, entry) != "ok":
-            raise InstallError(_modified_msg(name))
-    existing = target / REVIEWER_FILE
-    try:
-        override = extract_override(existing.read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError, FrontmatterLayoutError:
-        # Missing, unreadable, or a layout we can't safely cut an override from: there's no
-        # override to carry, and only a forced (or missing-copy) replace gets here.
-        override = ""
+    _check_replaceable(scope, name, entry, force)  # fail fast, before any staging work
+    override = _current_override(target)
     txn = _new_txn(scope, name)
     staged = txn.staged
     try:
@@ -291,12 +285,39 @@ def _install_from(
         if expect_hash is not None and digest != expect_hash:
             raise InstallError("source content doesn't match the lock hash (run `aeview update`)")
         intended = make_entry(digest)
+        # Again right before the swap: an edit (or an override change) saved during staging must
+        # not be the thing this swap sets aside and deletes.
+        _check_replaceable(scope, name, entry, force)
+        if _current_override(target) != override:
+            raise InstallError(f"'{name}' changed during the install; run it again")
         _swap(txn, install=True, prior=entry, intended=intended)
     except BaseException:
         if not txn.record.exists():  # before the swap began: just drop the staging copy
             shutil.rmtree(staged, ignore_errors=True)
         raise
     return intended
+
+
+def _check_replaceable(
+    scope: Scope, name: str, entry: ReviewerLockEntry | None, force: bool
+) -> None:
+    target = _target(scope, name)
+    if force or not target.exists():
+        return
+    if entry is None:
+        raise InstallError(f"{target} appeared meanwhile (--force to overwrite)")
+    if local_state(scope, name, entry) != "ok":
+        raise InstallError(_modified_msg(name))
+
+
+def _current_override(target: Path) -> str:
+    """The installed copy's `override-harnesses:` block to carry ("" when there's none). Missing,
+    unreadable, or a layout we can't safely cut an override from all mean nothing to carry — and
+    only a forced (or missing-copy) replace gets that far."""
+    try:
+        return extract_override((target / REVIEWER_FILE).read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError, FrontmatterLayoutError:
+        return ""
 
 
 def _upstream_hash(src: Path, root: Path, name: str, source_name: str) -> str:
@@ -376,22 +397,22 @@ def plan_add(
         exists = _target(scope, name).exists()
         entry = lock.reviewers.get(name)
         item = AddItem(candidate, name, replaces=exists)
-        if force:
-            pass  # --force overrides every conflict below
-        elif entry is not None and not _same_source(entry, tree, scope, candidate.relpath):
-            # Checked even when the dir is missing (a fresh clone before `aeview install`): the
-            # lock entry is what records the source, and a teammate committed it.
-            ref = f"#{entry.ref}" if entry.ref else ""
-            item.conflict = (
-                f"'{name}' is already installed from {entry.source}{ref} (--force to replace it)"
-            )
-        elif exists and entry is None:
-            item.conflict = (
-                f"{scope.reviewers_dir / name} exists and isn't managed by aeview "
-                f"(--force to overwrite)"
-            )
-        elif exists and entry is not None and local_state(scope, name, entry) == "modified":
-            item.conflict = _modified_msg(name)
+        if not force:
+            if entry is not None and not _same_source(entry, tree, scope, candidate.relpath):
+                # Checked even when the dir is missing (a fresh clone before `aeview install`): the
+                # lock entry is what records the source, and a teammate committed it.
+                ref = f"#{entry.ref}" if entry.ref else ""
+                item.conflict = (
+                    f"'{name}' is already installed from {entry.source}{ref} "
+                    f"(--force to replace it)"
+                )
+            elif exists and entry is None:
+                item.conflict = (
+                    f"{scope.reviewers_dir / name} exists and isn't managed by aeview "
+                    f"(--force to overwrite)"
+                )
+            elif exists and entry is not None and local_state(scope, name, entry) == "modified":
+                item.conflict = _modified_msg(name)
         items.append(item)
     return items
 

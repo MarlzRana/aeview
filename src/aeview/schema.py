@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from typing import Literal
+from urllib.parse import urlsplit
 
 from jsonschema.validators import validator_for
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -348,6 +349,18 @@ LockSourceType = Literal["github", "git", "local"]
 GIT_URL_PREFIXES = ("https://", "ssh://", "git@", "file://")
 
 
+def url_carries_secrets(url: str) -> bool:
+    """A URL with a password, an https username, or a query string — none of which may be recorded
+    in a lock (it's committed) or passed to git (its errors would echo them). `git@host:` and
+    `ssh://git@host` usernames are the normal SSH form."""
+    if url.startswith("git@"):
+        return "?" in url
+    parts = urlsplit(url)
+    return bool(
+        parts.password or parts.query or (parts.username and parts.scheme in ("http", "https"))
+    )
+
+
 def _check_reviewer_name(value: str) -> str:
     if not SAFE_REVIEWER_NAME.fullmatch(value) or value in RESERVED_REVIEWER_NAMES:
         raise ValueError(f"invalid reviewer name {value!r}")
@@ -401,6 +414,8 @@ class ReviewerLockEntry(BaseModel):
             raise ValueError("a git source needs a `commit`")
         if not self.url.startswith(GIT_URL_PREFIXES):
             raise ValueError(f"unsupported url {self.url!r}")
+        if url_carries_secrets(self.url):
+            raise ValueError("a lock url must not carry credentials or a query string")
         return self
 
 

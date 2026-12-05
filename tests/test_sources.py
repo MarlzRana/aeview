@@ -110,6 +110,9 @@ def test_local_sources_resolve_against_cwd(tmp_path):
         "ssh://git:secret@host/r.git",
         "https://github.com/o/r/tree/main/x#dev",  # a ref twice
         "https://gitlab.com/g/r/-/tree/main/x#dev",
+        "https://gitlab.com/g/r/-/blob/main/x",
+        "https://gitlab.com/g/r/-/tree",
+        "git@host:o/r.git?token=x",
         "http://github.com/o/r",
         "https://github.com/o/r/blob/main/x.md",
         "https://github.com/o",

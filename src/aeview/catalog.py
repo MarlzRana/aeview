@@ -55,11 +55,25 @@ def _children(container: Path, skip: frozenset[str] = frozenset()) -> list[Path]
     return sorted(c for c in container.iterdir() if c.is_dir() and c.name not in skip)
 
 
+# REVIEWER.md is read whole and YAML-parsed during discovery — before the install's file/byte
+# limits apply — so a source can't hand it an enormous file.
+MAX_REVIEWER_MD_BYTES = 256 * 1024
+
+
+def _too_big(md: Path) -> str | None:
+    size = md.stat().st_size
+    if size > MAX_REVIEWER_MD_BYTES:
+        return f"REVIEWER.md is {size} bytes (limit {MAX_REVIEWER_MD_BYTES})"
+    return None
+
+
 def _load(path: Path, name: str, settings: Settings) -> tuple[Reviewer | None, str | None]:
     if not SAFE_REVIEWER_NAME.fullmatch(name):
         return None, f"invalid reviewer name '{name}' (use letters, digits, '-' or '_')"
     if name in RESERVED_REVIEWER_NAMES:
         return None, f"'{name}' is a reserved reviewer name"
+    if (too_big := _too_big(path / REVIEWER_FILE)) is not None:
+        return None, too_big
     try:
         reviewer = load_reviewer(path, name, settings)
         # Install rewrites the frontmatter as text (drop upstream's override, --rename); reject a
@@ -79,15 +93,19 @@ def discover(root: Path, subpath: str | None, settings: Settings) -> Catalog:
         raise CatalogError(f"'{subpath}' is not a directory in the source")
 
     catalog = Catalog(candidates=[])
-    if (base / REVIEWER_FILE).is_file():
+    root_md = base / REVIEWER_FILE
+    if root_md.is_file():
         # Pointing straight at one reviewer: its dir name is incidental (a temp checkout, a repo
         # name), so the install name is the frontmatter name. Contain it *before* reading it — a
         # source can ship `REVIEWER.md -> /etc/passwd`.
-        if not (base / REVIEWER_FILE).resolve().is_relative_to(real_root):
+        if not root_md.resolve().is_relative_to(real_root):
             catalog.warnings.append(f"skipped {_rel(base, root)}: it links outside the source")
             return catalog
+        if (too_big := _too_big(root_md)) is not None:
+            catalog.candidates.append(Candidate(base.name, base, _rel(base, root), None, too_big))
+            return catalog
         try:
-            name = parse_reviewer(base / REVIEWER_FILE)[0].name
+            name = parse_reviewer(root_md)[0].name
         except ResolveError as exc:
             catalog.candidates.append(Candidate(base.name, base, _rel(base, root), None, str(exc)))
             return catalog

@@ -1451,3 +1451,124 @@ def test_an_interrupted_restore_is_finished(upstream, project):
     )
     installer.sweep(scope, lock)  # the lock needs no change, so the swap was the commit point
     assert _installed(project, "perf").exists() and _leftovers(project) == []
+
+
+# --- cycle-9 review fixes -----------------------------------------------------------------------
+
+
+def test_an_edit_saved_during_staging_is_not_swapped_away(upstream, project, monkeypatch):
+    from aeview import installer
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="UPSTREAM")
+    upstream.commit()
+    real = installer._materialize
+
+    def materialize_while_editing(src, root, dest, *rest):
+        real(src, root, dest, *rest)
+        if ".perf.tmp-" in dest.name:  # the install's staging copy, not the inspection hash
+            _installed(project, "perf").write_text(_md("perf", body="SAVED DURING STAGING"))
+
+    monkeypatch.setattr(installer, "_materialize", materialize_while_editing)
+    res = _run("update", "-p", "-y")
+    assert res.exit_code == 2 and "has local edits" in res.output
+    assert "SAVED DURING STAGING" in _installed(project, "perf").read_text()
+    assert _leftovers(project) == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:tok@github.com/o/r.git",
+        "https://tok@github.com/o/r.git",
+        "https://github.com/o/r.git?token=x",
+        "ssh://git:secret@host/r.git",
+        "ssh://git@host/r.git?token=x",
+    ],
+)
+def test_lock_urls_carrying_secrets_are_rejected(upstream, project, url):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    data = json.loads(lock_path.read_text())
+    data["reviewers"]["perf"]["url"] = url
+    lock_path.write_text(json.dumps(data))
+    res = _run("check", "-p")
+    assert res.exit_code == 2 and "must not carry credentials" in res.output
+    assert "tok" not in res.output.replace("must not carry credentials", "")
+
+
+def test_crashed_first_install_is_undone(upstream, project, monkeypatch):
+    with monkeypatch.context() as m:
+        _crash_on_lock_write(m)
+        _run("add", f"{upstream.url}@perf", "-p", "-y")
+    assert _installed(project, "perf").exists()  # swapped in, never locked
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0  # recovers first
+    assert not _installed(project, "perf").exists()
+    assert set(_lock(project)["reviewers"]) == {"sec"} and _leftovers(project) == []
+
+
+def test_update_exits_2_for_an_unreachable_source(upstream, project, tmp_path):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    lock_path.write_text(lock_path.read_text().replace(upstream.url, f"file://{tmp_path}/nope"))
+    res = runner.invoke(app, ["update", "-p", "-y"], env={"COLUMNS": "200"})
+    assert res.exit_code == 2 and "unreachable" in res.output
+
+
+def test_an_unreadable_record_leaves_its_swap_untouched(upstream, project):
+    from aeview import installer
+    from aeview.lockfile import read_lock, scope_for
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    reviewers = project / ".aeview" / "reviewers"
+    (reviewers / ".perf.old-0123abcd").mkdir()
+    (reviewers / ".perf.old-0123abcd" / "REVIEWER.md").write_text(_md("perf", body="BACKUP"))
+    (reviewers / ".perf.txn-0123abcd.json").write_text("{corrupt")
+    scope = scope_for("project", project)
+    installer.sweep(scope, read_lock(scope))
+    assert (reviewers / ".perf.old-0123abcd" / "REVIEWER.md").exists()
+    assert (reviewers / ".perf.txn-0123abcd.json").exists()
+
+
+def test_a_hand_changed_lock_keeps_the_backup_aside(upstream, project):
+    from aeview import installer
+    from aeview.lockfile import read_lock, scope_for, write_lock
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    scope = scope_for("project", project)
+    lock = read_lock(scope)
+    prior = lock.reviewers["perf"]
+    txn = installer._new_txn(scope, "perf")
+    shutil.copytree(_installed(project, "perf").parent, txn.staged)
+    intended = prior.model_copy(update={"hash": "sha256:" + "1" * 64})
+    installer._swap(txn, install=True, prior=prior, intended=intended)
+    lock.reviewers["perf"] = prior.model_copy(update={"hash": "sha256:" + "2" * 64})  # a pull
+    write_lock(scope, lock)
+    installer.sweep(scope, lock)
+    assert (project / ".aeview" / "reviewers" / f".perf.recovered-{txn.id}").is_dir()
+
+
+def test_same_name_from_another_path_in_the_same_repo_is_refused(upstream, project):
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    upstream.reviewer("sec", container=".aeview/reviewers")  # now shadows reviewers/sec
+    upstream.commit()
+    res = _run("add", f"{upstream.url}@sec", "-p", "-y")
+    assert res.exit_code == 2 and "already installed from" in res.output
+    assert _lock(project)["reviewers"]["sec"]["path"] == "reviewers/sec"
+
+
+def test_a_source_with_only_invalid_reviewers_says_so(upstream, project):
+    bad = Upstream(project.parent / "bad")
+    bad.write("reviewers/a/REVIEWER.md", _md("a", extra="harneses: []\n"))
+    bad.write("reviewers/b/REVIEWER.md", _md("b", extra="harneses: []\n"))
+    bad.commit()
+    res = _run("add", bad.url, "-p", "-y")
+    assert res.exit_code == 2 and "no valid reviewers" in res.output
+
+
+def test_an_oversized_reviewer_md_is_invalid_without_being_parsed(upstream, project, monkeypatch):
+    from aeview import catalog
+
+    monkeypatch.setattr(catalog, "MAX_REVIEWER_MD_BYTES", 10)
+    res = _run("add", upstream.url, "--list")
+    assert "REVIEWER.md is" in res.output and "(limit 10)" in res.output
