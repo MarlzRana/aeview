@@ -19,6 +19,7 @@ from aeview.scope import ScopeError
 from aeview.worktree import (
     WorktreeBusyError,
     acquire_lease,
+    pr_worktree_path,
     prepare_pr_worktree,
     worktrees_dir,
 )
@@ -46,12 +47,20 @@ def push_pr_head(repo: Path) -> str:
     return git(repo, "rev-parse", "HEAD").strip()
 
 
+def prepare(cwd: Path, number: str) -> tuple[Path, str]:
+    lease = acquire_lease(pr_worktree_path(cwd, number), number, None)
+    try:
+        return prepare_pr_worktree(cwd, number, lease)
+    finally:
+        lease.release()
+
+
 def wt_head(wt: Path) -> str:
     return git(wt, "rev-parse", "HEAD").strip()
 
 
 def test_creates_a_detached_worktree_on_the_pr_head(aeview_home, pr_repo):
-    wt, sha = prepare_pr_worktree(pr_repo, "7")
+    wt, sha = prepare(pr_repo, "7")
     assert wt == worktrees_dir() / "repo-pr-7"
     assert wt_head(wt) == sha == git(pr_repo, "rev-parse", "pr").strip()
     assert git(pr_repo, "rev-parse", "refs/aeview/pr/7").strip() == sha  # pinned, not FETCH_HEAD
@@ -63,16 +72,16 @@ def test_creates_a_detached_worktree_on_the_pr_head(aeview_home, pr_repo):
 def test_works_from_a_subdirectory(aeview_home, pr_repo):
     sub = pr_repo / "sub"
     sub.mkdir()
-    wt, _ = prepare_pr_worktree(sub, "7")
+    wt, _ = prepare(sub, "7")
     assert wt == worktrees_dir() / "repo-pr-7"
 
 
 def test_linked_worktrees_of_one_repo_share_the_pr_worktree(aeview_home, pr_repo, tmp_path):
     linked = tmp_path / "linked-checkout"
     git(pr_repo, "worktree", "add", "-q", "--detach", str(linked))
-    wt, _ = prepare_pr_worktree(linked, "7")
+    wt, _ = prepare(linked, "7")
     assert wt == worktrees_dir() / "repo-pr-7"  # named for the repo, not the linked dir
-    assert prepare_pr_worktree(pr_repo, "7")[0] == wt
+    assert prepare(pr_repo, "7")[0] == wt
 
 
 def test_a_bare_clone_names_the_worktree_without_its_git_suffix(aeview_home, pr_repo, tmp_path):
@@ -81,12 +90,12 @@ def test_a_bare_clone_names_the_worktree_without_its_git_suffix(aeview_home, pr_
     git(bare, "remote", "set-url", "origin", git(pr_repo, "remote", "get-url", "origin").strip())
     linked = tmp_path / "proj-main"
     git(bare, "worktree", "add", "-q", "--detach", str(linked), "main")
-    wt, _ = prepare_pr_worktree(linked, "7")
+    wt, _ = prepare(linked, "7")
     assert wt == worktrees_dir() / "proj-pr-7"
 
 
 def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
-    wt, first = prepare_pr_worktree(pr_repo, "7")
+    wt, first = prepare(pr_repo, "7")
     (wt / "pr_file.py").write_text("stray edit\n")
     (wt / ".aeviewignore").write_text("*\n")  # untracked: would silently ignore the whole PR
     git(pr_repo, "checkout", "-q", "pr")
@@ -94,7 +103,7 @@ def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
     push_pr_head(pr_repo)
     git(pr_repo, "checkout", "-q", "main")
 
-    again, sha = prepare_pr_worktree(pr_repo, "7")
+    again, sha = prepare(pr_repo, "7")
     assert again == wt and sha == second != first
     assert wt_head(wt) == second
     assert (wt / "pr_file.py").read_text() == "x = 2\n"  # the stray edit didn't block the refresh
@@ -102,14 +111,14 @@ def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
 
 
 def test_rerun_follows_a_force_pushed_pr_head(aeview_home, pr_repo):
-    wt, first = prepare_pr_worktree(pr_repo, "7")
+    wt, first = prepare(pr_repo, "7")
     git(pr_repo, "checkout", "-q", "pr")
     git(pr_repo, "reset", "-q", "--hard", "main")
     rewritten = commit(pr_repo, "pr_file.py", "rewritten\n", "rebased pr")
     push_pr_head(pr_repo)
     git(pr_repo, "checkout", "-q", "main")
 
-    _, sha = prepare_pr_worktree(pr_repo, "7")
+    _, sha = prepare(pr_repo, "7")
     assert sha == rewritten != first and wt_head(wt) == rewritten
 
 
@@ -127,8 +136,8 @@ def test_checkout_never_runs_hooks_from_the_pr(aeview_home, pr_repo, tmp_path):
     push_pr_head(pr_repo)
     git(pr_repo, "checkout", "-q", "main")
 
-    wt, _ = prepare_pr_worktree(pr_repo, "7")
-    prepare_pr_worktree(pr_repo, "7")  # the refresh path checks out too
+    wt, _ = prepare(pr_repo, "7")
+    prepare(pr_repo, "7")  # the refresh path checks out too
     assert (wt / ".githooks" / "post-checkout").exists()
     assert not marker.exists()
 
@@ -140,21 +149,21 @@ def test_refresh_never_recurses_into_the_prs_submodules(aeview_home, pr_repo, tm
     commit(sub, "planted.txt", "x\n", "init")
     git(pr_repo, "config", "submodule.recurse", "true")
     git(pr_repo, "config", "protocol.file.allow", "always")
-    prepare_pr_worktree(pr_repo, "7")
+    prepare(pr_repo, "7")
     git(pr_repo, "checkout", "-q", "pr")
     git(pr_repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "vendor")
     git(pr_repo, "commit", "-q", "-m", "add submodule")
     push_pr_head(pr_repo)
     git(pr_repo, "checkout", "-q", "main")
 
-    wt, _ = prepare_pr_worktree(pr_repo, "7")
+    wt, _ = prepare(pr_repo, "7")
     assert not (wt / "vendor" / "planted.txt").exists()
 
 
 def test_recreates_a_worktree_deleted_out_from_under_git(aeview_home, pr_repo):
-    wt, sha = prepare_pr_worktree(pr_repo, "7")
+    wt, sha = prepare(pr_repo, "7")
     shutil.rmtree(wt)  # still registered with git, but gone
-    again, again_sha = prepare_pr_worktree(pr_repo, "7")
+    again, again_sha = prepare(pr_repo, "7")
     assert again == wt and again_sha == sha and wt_head(wt) == sha
 
 
@@ -162,13 +171,13 @@ def test_leaves_the_users_other_missing_worktrees_registered(aeview_home, pr_rep
     away = tmp_path / "on-unmounted-volume"
     git(pr_repo, "worktree", "add", "-q", "--detach", str(away))
     shutil.rmtree(away)
-    prepare_pr_worktree(pr_repo, "7")
+    prepare(pr_repo, "7")
     assert str(away) in git(pr_repo, "worktree", "list")
 
 
 def test_unknown_pr_fails_with_the_origin_assumption(aeview_home, pr_repo):
     with pytest.raises(ScopeError, match="couldn't fetch PR #8's head from origin"):
-        prepare_pr_worktree(pr_repo, "8")
+        prepare(pr_repo, "8")
 
 
 def test_refuses_a_same_named_dir_from_another_repo(aeview_home, pr_repo, tmp_path):
@@ -177,13 +186,13 @@ def test_refuses_a_same_named_dir_from_another_repo(aeview_home, pr_repo, tmp_pa
     worktrees_dir().mkdir(parents=True)
     shutil.move(other, worktrees_dir() / "repo-pr-7")
     with pytest.raises(ScopeError, match="isn't a worktree of"):
-        prepare_pr_worktree(pr_repo, "7")
+        prepare(pr_repo, "7")
 
 
 def test_refuses_a_plain_dir_at_the_worktree_path(aeview_home, pr_repo):
     (worktrees_dir() / "repo-pr-7").mkdir(parents=True)
     with pytest.raises(ScopeError, match="isn't a worktree of"):
-        prepare_pr_worktree(pr_repo, "7")
+        prepare(pr_repo, "7")
 
 
 def test_never_force_checks_out_the_users_checkout(aeview_home, pr_repo):
@@ -192,7 +201,7 @@ def test_never_force_checks_out_the_users_checkout(aeview_home, pr_repo):
     worktrees_dir().mkdir(parents=True)
     (worktrees_dir() / "repo-pr-7").symlink_to(pr_repo)
     with pytest.raises(ScopeError, match="isn't a worktree of"):
-        prepare_pr_worktree(pr_repo, "7")
+        prepare(pr_repo, "7")
     assert (pr_repo / "app.py").read_text() == "unsaved work\n"
 
 
@@ -206,13 +215,13 @@ def test_never_force_checks_out_a_repo_containing_the_worktrees_dir(aeview_home,
     (home / "dotfile").write_text("unsaved work\n")
     (worktrees_dir() / "home-pr-7").mkdir(parents=True)
     with pytest.raises(ScopeError, match="isn't a worktree of"):
-        prepare_pr_worktree(home, "7")
+        prepare(home, "7")
     assert (home / "dotfile").read_text() == "unsaved work\n"
 
 
 def test_outside_a_repo_errors(aeview_home, tmp_path):
     with pytest.raises(ScopeError, match="inside a git repository"):
-        prepare_pr_worktree(tmp_path, "7")
+        prepare(tmp_path, "7")
 
 
 # --- aeview run --worktree --------------------------------------------------------------
@@ -262,18 +271,29 @@ def test_run_worktree_ignores_the_users_checkout_config(aeview_home, pr_repo, st
     assert "all changes matched .aeviewignore" in result.stderr
 
 
-def test_run_worktree_records_the_worktree_as_the_run_cwd(
+def test_run_worktree_runs_the_harnesses_in_the_worktree(
     aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
 ):
+    from aeview.harness import claude_code
+
+    cwds: list[str] = []
+    real_query = claude_code.query
+
+    def query(*, prompt, options, transport=None):
+        cwds.append(str(options.cwd))
+        return real_query(prompt=prompt, options=options, transport=transport)
+
+    monkeypatch.setattr(claude_code, "query", query)
     monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
     monkeypatch.chdir(pr_repo)
     result = CliRunner().invoke(
         app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default", "--json"]
     )
     assert result.exit_code == 1, result.output  # the stub plants a finding
-    run_id = json.loads(result.stdout)["run_id"]
-    manifest = json.loads((runs_dir() / run_id / "run.json").read_text())
-    assert Path(manifest["cwd"]) == worktrees_dir() / "repo-pr-7"  # resume re-runs from here
+    wt = worktrees_dir() / "repo-pr-7"
+    assert cwds and set(cwds) == {str(wt)}  # the process cwd stays the user's checkout
+    manifest = RunStore(json.loads(result.stdout)["run_id"]).read_manifest()
+    assert manifest.cwd == wt and manifest.invocation.worktree  # resume re-runs from here
 
 
 def test_run_worktree_posts_when_the_pr_head_matches(
@@ -306,6 +326,7 @@ def test_run_worktree_refuses_when_the_pr_head_moved(
     assert "PR #7's head on GitHub (deadbeefcafe) isn't the commit fetched" in result.stderr
     assert not gh_log.exists()  # no `gh api` call: neither progress comment nor review
     assert not any(runs_dir().iterdir())
+    assert lock_path().read_text() == ""  # released on the error exit too
 
 
 def test_run_worktree_refuses_an_unconfirmed_pr_head(
@@ -320,6 +341,7 @@ def test_run_worktree_refuses_an_unconfirmed_pr_head(
     assert result.exit_code == 2
     assert "couldn't confirm PR #7's head with gh" in result.stderr
     assert not any(runs_dir().iterdir())
+    assert lock_path().read_text() == ""  # released on the error exit too
 
 
 def test_run_worktree_normalizes_the_pr_number(aeview_home, pr_repo, stub_gh, monkeypatch):
@@ -474,15 +496,47 @@ def test_the_heartbeat_renews_the_lease(aeview_home, pr_repo, monkeypatch):
     assert lock_path().read_text() == ""
 
 
-def test_a_taken_over_lease_is_reported_lost_and_left_alone(aeview_home, pr_repo):
+def test_a_taken_over_lease_cant_move_the_tree_and_is_left_alone(aeview_home, pr_repo):
     lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
     plant_lease(pid=os.getppid(), expires_in=60)  # another run took it after we stalled
-    lease.set_head("c" * 40)
+    with pytest.raises(WorktreeBusyError, match="stalled past its worktree lease"):
+        prepare_pr_worktree(pr_repo, "7", lease)
     assert lease.lost
+    assert not (worktrees_dir() / "repo-pr-7").exists()  # the new holder's tree is untouched
     lease.release()
     assert WorktreeLeaseHolder.model_validate_json(lock_path().read_text()).token == "someone-else"
     with pytest.raises(WorktreeBusyError):
         acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+
+
+def test_a_failing_heartbeat_marks_the_lease_lost(aeview_home, monkeypatch):
+    monkeypatch.setattr(worktree, "LEASE_TTL_SECONDS", 0.15)
+    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+
+    def broken(path):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(worktree, "_locked", broken)
+    time.sleep(0.3)
+    assert lease.lost
+
+
+def test_release_racing_the_heartbeat_isnt_reported_as_lost(aeview_home, monkeypatch):
+    monkeypatch.setattr(worktree, "LEASE_TTL_SECONDS", 0.003)  # renewing ~every millisecond
+    for _ in range(20):
+        lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+        time.sleep(0.005)
+        lease.release()
+        assert not lease.lost
+
+
+def test_a_lost_lease_warns_that_reviewers_may_have_read_another_commit(aeview_home, capsys):
+    from aeview.cli import _release_lease
+
+    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+    lease.lost = True
+    _release_lease(lease)
+    assert "may have read files from a different commit" in capsys.readouterr().err
 
 
 def _worktree_run_with_a_failed_review(pr_repo, monkeypatch) -> RunStore:
@@ -517,10 +571,56 @@ def test_resume_repins_the_worktree_to_the_reviewed_commit(
     commit(pr_repo, "pr_file.py", "x = 3\n", "later push")
     push_pr_head(pr_repo)
     git(pr_repo, "checkout", "-q", "main")
-    wt, moved = prepare_pr_worktree(pr_repo, "7")  # a later run of the PR moved the worktree
+    wt, moved = prepare(pr_repo, "7")  # a later run of the PR moved the worktree
     assert moved != reviewed
 
     resumed = CliRunner().invoke(app, ["resume", store.run_id])
     assert resumed.exit_code == 1, resumed.output
     assert wt_head(wt) == reviewed
     assert (wt / "pr_file.py").read_text() == "x = 1\n"
+
+
+def test_resume_never_resets_a_tree_a_plain_run_started_in(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    # E.g. an agent working inside the review worktree runs a plain `--scope pr:7` there; resuming
+    # that run must not take the tree over (checkout --force + clean) as if it were --worktree's.
+    wt, _ = prepare(pr_repo, "7")
+    monkeypatch.chdir(wt)
+    result = CliRunner().invoke(app, ["run", "--scope", "pr:7", "--reviewers", "default", "--json"])
+    store = RunStore(json.loads(result.stdout)["run_id"])
+    [review] = store.read_reviews()
+    review.status = "failed"
+    store.write_review(review)
+    (wt / "notes.txt").write_text("the agent's work\n")
+
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 1, resumed.output
+    assert (wt / "notes.txt").read_text() == "the agent's work\n"
+
+
+def test_resume_refuses_when_the_worktree_is_gone(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    store = _worktree_run_with_a_failed_review(pr_repo, monkeypatch)
+    before = store.read_manifest().overall
+    git(pr_repo, "worktree", "remove", "--force", str(worktrees_dir() / "repo-pr-7"))
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 2
+    assert "its PR worktree or reviewed commit is gone" in resumed.stderr
+    assert store.read_manifest().overall == before
+
+
+def test_resume_refuses_and_releases_when_the_repin_fails(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    store = _worktree_run_with_a_failed_review(pr_repo, monkeypatch)
+    before = store.read_manifest().overall
+    wt = worktrees_dir() / "repo-pr-7"
+    git(pr_repo, "worktree", "remove", "--force", str(wt))
+    wt.mkdir()  # something that isn't a worktree took its place
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 2
+    assert f"cannot resume run '{store.run_id}'" in resumed.stderr
+    assert store.read_manifest().overall == before
+    assert lock_path().read_text() == ""

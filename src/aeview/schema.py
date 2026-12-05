@@ -260,6 +260,7 @@ class Invocation(BaseModel):
     reviewers: list[str]
     scope: ScopeSpec
     post_comments: bool = False
+    worktree: bool = False  # ran in aeview's own PR worktree (`run --worktree`), which it may reset
 
 
 class RosterEntry(BaseModel):

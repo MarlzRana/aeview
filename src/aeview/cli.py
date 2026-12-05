@@ -94,7 +94,6 @@ from .worktree import (
     WorktreeBusyError,
     WorktreeLease,
     acquire_lease,
-    is_review_worktree,
     pr_worktree_path,
     prepare_pr_worktree,
     repin_worktree,
@@ -242,8 +241,7 @@ def run(
             # Held from before the refresh until exit, so another run can't move the tree under us.
             lease = acquire_lease(pr_worktree_path(cwd, value), value, None if dry_run else run_id)
             _release_on_exit(ctx, lease)
-            cwd, sha = prepare_pr_worktree(cwd, value)
-            lease.set_head(sha)
+            cwd, sha = prepare_pr_worktree(cwd, value, lease)
             pr_worktree = (value, sha)
             typer.echo(f"aeview: reviewing PR #{value} from worktree {cwd}", err=True)
         patch_text = _read_patch(value) if stype == "patch" else None
@@ -261,8 +259,10 @@ def run(
             # --worktree run can check it against the checked-out commit.
             capture_head=not dry_run,
         )
-        if pr_worktree and not dry_run:
-            _require_worktree_head(*pr_worktree, plan.bundle.head_sha)
+        if pr_worktree:
+            plan.worktree = True
+            if not dry_run:
+                _require_worktree_head(*pr_worktree, plan.bundle.head_sha)
         # Resolve (and require an open) PR before the fan-out, so --post-comments fails fast instead
         # of spending a whole panel only to find nowhere to post.
         pr_target = resolve_pr_target(cwd, value) if post_comments else None
@@ -587,6 +587,7 @@ class _Plan:
     # same file a real run freezes.
     dedup: _PlannedDedup | None
     notice: str | None = None  # the scope's heads-up about what was (not) reviewed
+    worktree: bool = False  # planned inside aeview's own PR worktree (`run --worktree`)
 
 
 def _plan_run(
@@ -721,6 +722,7 @@ async def _execute(
             reviewers=plan.names,
             scope=plan.bundle.scope,
             post_comments=pr_post is not None,
+            worktree=plan.worktree,
         ),
         roster=plan.roster,
         dedup=plan.dedup.plan if plan.dedup is not None else None,
@@ -1147,23 +1149,29 @@ def _resume_worktree_lease(rid: str, manifest: RunManifest) -> WorktreeLease | N
     """A `--worktree` run's resume re-runs reviewers in the shared PR worktree, so it takes the same
     lease, then moves the worktree back to the reviewed commit (a later run of the PR may have moved
     it), so the frozen diff is reviewed against the files it was taken from."""
-    wt = manifest.cwd
-    if wt is None or not is_review_worktree(wt) or not wt.is_dir():
-        return None
-    number = str(manifest.pr.target.number) if manifest.pr else wt.name
+    if not manifest.invocation.worktree:
+        return None  # never reset a tree the run didn't get from `--worktree`
+    wt, pr = manifest.cwd, manifest.pr
+    # A --worktree run always records both (it refuses to start unpinned); fail closed rather than
+    # re-run reviewers against a tree we can't put back on the reviewed commit.
+    if wt is None or not wt.is_dir() or pr is None or pr.head_sha is None:
+        typer.echo(
+            f"aeview: cannot resume run '{rid}': its PR worktree or reviewed commit is gone; "
+            "start a new review with `aeview run --scope pr:<n> --worktree`",
+            err=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
     try:
-        lease = acquire_lease(wt, number, rid)
+        lease = acquire_lease(wt, str(pr.target.number), rid)
     except WorktreeBusyError as exc:
         typer.echo(f"aeview: {exc}", err=True)
         raise typer.Exit(EXIT_ERROR) from exc
-    if head := (manifest.pr.head_sha if manifest.pr else None):
-        try:
-            repin_worktree(wt, head)
-        except ScopeError as exc:
-            _release_lease(lease)
-            typer.echo(f"aeview: cannot resume run '{rid}': {exc}", err=True)
-            raise typer.Exit(EXIT_ERROR) from exc
-        lease.set_head(head)
+    try:
+        repin_worktree(wt, pr.head_sha, lease)
+    except ScopeError as exc:
+        _release_lease(lease)
+        typer.echo(f"aeview: cannot resume run '{rid}': {exc}", err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
     return lease
 
 

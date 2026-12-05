@@ -162,8 +162,8 @@ aeview run --scope pr:62 --worktree --post-comments
 
 aeview fetches `pull/<n>/head` from `origin` (into `refs/aeview/pr/<n>`), then creates
 `~/.aeview/worktrees/<repo>-pr-<n>`, or moves it to the latest head if it already exists, discarding
-anything left in it. Your checkout is untouched. Git hooks and submodule recursion are disabled for
-the checkout.
+anything left in it. Your checkout is untouched. Git hooks, submodule recursion, and LFS filters are
+disabled for the checkout (LFS files stay pointer files).
 
 - **The whole run happens inside it**: reviewer discovery, `.aeviewignore`, `DEDUPLICATION.md`, and
   the harnesses. So a PR that changes a reviewer is reviewed by its own version, and the PR's author

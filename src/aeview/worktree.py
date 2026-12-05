@@ -33,6 +33,18 @@ from .schema import WorktreeLeaseHolder
 from .scope import ScopeError, repo_root
 
 _COMMON_DIR = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+_SAFE_CHECKOUT = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.required=false",
+)
 LEASE_TTL_SECONDS = 60.0
 
 
@@ -45,9 +57,9 @@ def pr_worktree_path(cwd: Path, number: str) -> Path:
     return _locate(cwd, number)[2]
 
 
-def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
-    """Create or refresh `~/.aeview/worktrees/<repo>-pr-<n>` on PR #n's head; return its path and
-    the checked-out commit. Hold the worktree's lease while calling this."""
+def prepare_pr_worktree(cwd: Path, number: str, lease: WorktreeLease) -> tuple[Path, str]:
+    """Create or refresh `~/.aeview/worktrees/<repo>-pr-<n>` on PR #n's head under `lease` (this
+    worktree's); return its path and the checked-out commit."""
     root, common, wt = _locate(cwd, number)
     # A PR-private ref, not FETCH_HEAD: a concurrent fetch from this checkout (another PR's run)
     # would overwrite FETCH_HEAD between our fetch and the read of it.
@@ -69,27 +81,26 @@ def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
             f"({fetch.stderr.strip() or 'git fetch failed'}). It assumes origin hosts the PR."
         )
     sha = _git(["rev-parse", f"{ref}^{{commit}}"], root).strip()
-    if wt.exists():
-        _move_to(wt, sha, root, common)
-    else:
-        wt.parent.mkdir(parents=True, exist_ok=True)
-        # --force replaces a registered-but-deleted copy of this path (and only it; `worktree prune`
-        # would also forget the user's other missing worktrees, e.g. on an unmounted volume).
-        _git(["worktree", "add", "--quiet", "--force", "--detach", str(wt), sha], root)
+    with lease.fenced(sha):
+        if wt.exists():
+            _move_to(wt, sha, root, common)
+        else:
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            # --force replaces a registered-but-deleted copy of this path (and only it; `worktree
+            # prune` would also forget the user's other missing worktrees, e.g. on an unmounted
+            # volume).
+            _git(["worktree", "add", "--quiet", "--force", "--detach", str(wt), sha], root)
     return wt, sha
 
 
-def repin_worktree(wt: Path, sha: str) -> None:
+def repin_worktree(wt: Path, sha: str, lease: WorktreeLease) -> None:
     """Move an existing review worktree back to `sha` (a resume's reviewed commit, which a later run
-    may have moved it off). Hold the worktree's lease while calling this."""
+    may have moved it off) under `lease` (this worktree's)."""
     res = run_sync(["git", *_COMMON_DIR], cwd=wt)
     if res.returncode != 0:
         raise ScopeError(f"{wt} isn't a git worktree any more; re-run the review instead")
-    _move_to(wt, sha, wt, Path(res.stdout.strip()).resolve())
-
-
-def is_review_worktree(path: Path) -> bool:
-    return path.parent == worktrees_dir()
+    with lease.fenced(sha):
+        _move_to(wt, sha, wt, Path(res.stdout.strip()).resolve())
 
 
 # --- the lease ---------------------------------------------------------------------------
@@ -102,37 +113,64 @@ class WorktreeBusyError(ScopeError):
 @dataclass(slots=True)
 class WorktreeLease:
     """A held lease on one review worktree, renewed by a daemon thread until `release()`. `lost`
-    means another run took it over after this one stalled past expiry."""
+    means it lapsed mid-run (a stalled heartbeat, so another run may have taken the tree over)."""
 
     path: Path
     holder: WorktreeLeaseHolder
     lost: bool = False
     _stop: threading.Event = field(default_factory=threading.Event)
+    _thread: threading.Thread | None = None
 
-    def set_head(self, sha: str) -> None:
-        self.holder.head_sha = sha
-        self._renew()
+    @contextlib.contextmanager
+    def fenced(self, head_sha: str) -> Iterator[None]:
+        """Run a change to the tree under the lease file's flock, only while the lease is still
+        ours: a run that stalled past expiry must not move the tree under the run that took over.
+        Records `head_sha` as what the holder is now reviewing."""
+        with _locked(self.path) as fh:
+            if not self._is_ours(_read(fh)):
+                self._lose()
+                raise WorktreeBusyError(
+                    "this run stalled past its worktree lease and another run took it over; re-run"
+                )
+            yield
+            self.holder.head_sha = head_sha
+            self._extend(fh)
 
     def release(self) -> None:
         self._stop.set()
+        if self._thread is not None:
+            self._thread.join()  # so a renewal in flight can't misread the cleared file as a loss
         with _locked(self.path) as fh:
             if self._is_ours(_read(fh)):
                 _write(fh, None)
 
+    def _start_heartbeat(self) -> None:
+        self._thread = threading.Thread(
+            target=self._heartbeat, name=f"aeview-lease-{self.path.stem}", daemon=True
+        )
+        self._thread.start()
+
     def _heartbeat(self) -> None:
         while not self._stop.wait(LEASE_TTL_SECONDS / 3):
-            self._renew()
-
-    def _renew(self) -> None:
-        with _locked(self.path) as fh:
-            if not self._is_ours(_read(fh)):
-                # Taken over after this run stalled past expiry (e.g. a suspended laptop): stop
-                # claiming it; the tree may have moved under this run.
-                self.lost = True
-                self._stop.set()
+            try:
+                with _locked(self.path) as fh:
+                    if self._stop.is_set():
+                        return
+                    if not self._is_ours(_read(fh)):
+                        self._lose()
+                        return
+                    self._extend(fh)
+            except OSError:
+                self._lose()  # can't renew, so the lease will lapse: say so rather than go quiet
                 return
-            self.holder.expires_at = time.time() + LEASE_TTL_SECONDS
-            _write(fh, self.holder)
+
+    def _extend(self, fh: IO[str]) -> None:
+        self.holder.expires_at = time.time() + LEASE_TTL_SECONDS
+        _write(fh, self.holder)
+
+    def _lose(self) -> None:
+        self.lost = True
+        self._stop.set()
 
     def _is_ours(self, current: WorktreeLeaseHolder | None) -> bool:
         return current is not None and current.token == self.holder.token
@@ -155,7 +193,7 @@ def acquire_lease(wt: Path, number: str, run_id: str | None) -> WorktreeLease:
             raise WorktreeBusyError(_busy_message(number, current))
         _write(fh, holder)
     lease = WorktreeLease(path, holder)
-    threading.Thread(target=lease._heartbeat, name=f"aeview-lease-{wt.name}", daemon=True).start()
+    lease._start_heartbeat()
     return lease
 
 
@@ -247,10 +285,10 @@ def _require_own_worktree(wt: Path, root: Path, common: Path) -> None:
 def _git(args: Sequence[str], cwd: Path) -> str:
     # Checking out the PR must not act on its contents outside the sandbox. Hooks off: a relative
     # core.hooksPath resolves inside the worktree, so a post-checkout hook the PR author wrote would
-    # run. No submodule recursion: it would clone whatever URLs the PR's .gitmodules names.
-    res = run_sync(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", *args], cwd=cwd
-    )
+    # run. No submodule recursion: it would clone whatever URLs the PR's .gitmodules names. No LFS
+    # filters: the PR's .lfsconfig would point git-lfs at a server of the author's choosing (LFS
+    # files stay pointer files).
+    res = run_sync(["git", *_SAFE_CHECKOUT, *args], cwd=cwd)
     if res.returncode != 0:
         raise ScopeError(res.stderr.strip() or f"git {' '.join(args)} failed")
     return res.stdout
