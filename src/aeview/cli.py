@@ -238,9 +238,18 @@ def run(
             patch_text,
             settings,
             # Capture PR identity + head SHA on every real `--scope pr` run (not dry-run) so
-            # `aeview post-comments` can publish a historic run if the PR hasn't moved.
+            # `aeview post-comments` can publish a historic run if the PR hasn't moved, and a
+            # --worktree run can check it against the checked-out commit.
             capture_head=not dry_run,
         )
+        if worktree_sha and not dry_run and plan.bundle.head_sha != worktree_sha:
+            # A push landed around the worktree fetch or the diff, so the reviewers would read
+            # files from a different commit than the diff under review.
+            raise ScopeError(
+                f"PR #{value} moved while aeview was preparing it (worktree at "
+                f"{worktree_sha[:12]}, diff at {(plan.bundle.head_sha or 'a moving head')[:12]}); "
+                "re-run to review the latest head"
+            )
         # Resolve (and require an open) PR before the fan-out, so --post-comments fails fast instead
         # of spending a whole panel only to find nowhere to post.
         pr_target = resolve_pr_target(cwd, value) if post_comments else None
@@ -254,14 +263,6 @@ def run(
 
     if plan.notice:
         typer.echo(f"aeview: {plan.notice}", err=True)
-    if worktree_sha and plan.bundle.head_sha and plan.bundle.head_sha != worktree_sha:
-        # A push landed between the worktree fetch and the diff: the diff (and any posted comments)
-        # is the newer head, while reviewers read files at the older one.
-        typer.echo(
-            f"aeview: the PR head moved to {plan.bundle.head_sha[:12]} after the worktree was "
-            f"checked out at {worktree_sha[:12]}; re-run to review the latest files",
-            err=True,
-        )
     if plan.ignored:  # surface what .aeviewignore dropped — never silently
         typer.echo(f"aeview: excluded {len(plan.ignored)} file(s) via .aeviewignore", err=True)
     if plan.auto_activated:  # surface which reviewers the changed paths pulled in — never silently

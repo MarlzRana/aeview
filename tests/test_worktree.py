@@ -43,6 +43,7 @@ def test_creates_a_detached_worktree_on_the_pr_head(aeview_home, pr_repo):
     wt, sha = prepare_pr_worktree(pr_repo, "7")
     assert wt == worktrees_dir() / "repo-pr-7"
     assert wt_head(wt) == sha == git(pr_repo, "rev-parse", "pr").strip()
+    assert git(pr_repo, "rev-parse", "refs/aeview/pr/7").strip() == sha  # pinned, not FETCH_HEAD
     assert (wt / "pr_file.py").read_text() == "x = 1\n"
     assert git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip() == "HEAD"  # detached, no branch
     assert not (pr_repo / "pr_file.py").exists()  # the user's checkout is untouched
@@ -85,6 +86,38 @@ def test_rerun_reuses_and_refreshes_the_worktree(aeview_home, pr_repo):
     assert again == wt and sha == second != first
     assert wt_head(wt) == second
     assert (wt / "pr_file.py").read_text() == "x = 2\n"  # the stray edit didn't block the refresh
+
+
+def test_rerun_follows_a_force_pushed_pr_head(aeview_home, pr_repo):
+    wt, first = prepare_pr_worktree(pr_repo, "7")
+    git(pr_repo, "checkout", "-q", "pr")
+    git(pr_repo, "reset", "-q", "--hard", "main")
+    rewritten = commit(pr_repo, "pr_file.py", "rewritten\n", "rebased pr")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+
+    _, sha = prepare_pr_worktree(pr_repo, "7")
+    assert sha == rewritten != first and wt_head(wt) == rewritten
+
+
+def test_checkout_never_runs_hooks_from_the_pr(aeview_home, pr_repo, tmp_path):
+    # With a relative hooksPath, git would look for hooks in the new worktree — the PR's files.
+    marker = tmp_path / "hook-ran"
+    git(pr_repo, "config", "core.hooksPath", ".githooks")
+    git(pr_repo, "checkout", "-q", "pr")
+    hook = pr_repo / ".githooks" / "post-checkout"
+    hook.parent.mkdir()
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(0o755)
+    git(pr_repo, "add", ".githooks")
+    git(pr_repo, "commit", "-q", "-m", "add hook")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+
+    wt, _ = prepare_pr_worktree(pr_repo, "7")
+    prepare_pr_worktree(pr_repo, "7")  # the refresh path checks out too
+    assert (wt / ".githooks" / "post-checkout").exists()
+    assert not marker.exists()
 
 
 def test_recreates_a_worktree_deleted_out_from_under_git(aeview_home, pr_repo):
@@ -143,6 +176,7 @@ def test_run_worktree_dry_run_resolves_reviewers_from_the_pr(
 def test_run_worktree_records_the_worktree_as_the_run_cwd(
     aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
 ):
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
     monkeypatch.chdir(pr_repo)
     result = CliRunner().invoke(
         app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default", "--json"]
@@ -153,14 +187,10 @@ def test_run_worktree_records_the_worktree_as_the_run_cwd(
     assert Path(manifest["cwd"]) == worktrees_dir() / "repo-pr-7"  # resume re-runs from here
 
 
-@pytest.mark.parametrize("moved", [True, False])
-def test_run_worktree_posts_and_warns_only_when_the_pr_head_moved(
-    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, tmp_path, moved
+def test_run_worktree_posts_when_the_pr_head_matches(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, tmp_path
 ):
-    # A moved head (the stub's deadbeefcafe vs the fetched sha, as after a mid-run push) warns but
-    # still reviews and posts; a matching head stays silent.
-    if not moved:
-        monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
     cap = tmp_path / "review.json"
     monkeypatch.setenv("AEVIEW_GH_CAPTURE", str(cap))
     monkeypatch.chdir(pr_repo)
@@ -169,5 +199,20 @@ def test_run_worktree_posts_and_warns_only_when_the_pr_head_moved(
         ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default", "--post-comments"],
     )
     assert result.exit_code == 1, result.output  # the stub plants a finding
-    assert cap.exists()
-    assert ("the PR head moved to" in result.stderr) is moved
+    assert json.loads(cap.read_text())["commit_id"] == git(pr_repo, "rev-parse", "pr").strip()
+
+
+@pytest.mark.parametrize("post", [True, False])
+def test_run_worktree_refuses_when_the_pr_head_moved(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, tmp_path, post
+):
+    # The stub's PR head (deadbeefcafe) differs from the fetched one, as after a push mid-setup:
+    # reviewers would read other files than the diff, so stop before any review or post.
+    cap = tmp_path / "review.json"
+    monkeypatch.setenv("AEVIEW_GH_CAPTURE", str(cap))
+    monkeypatch.chdir(pr_repo)
+    args = ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default"]
+    result = CliRunner().invoke(app, args + (["--post-comments"] if post else []))
+    assert result.exit_code == 2
+    assert "PR #7 moved while aeview was preparing it" in result.stderr
+    assert not cap.exists() and not any(runs_dir().iterdir())

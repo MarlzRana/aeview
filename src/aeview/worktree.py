@@ -68,7 +68,9 @@ def _require_same_repo(wt: Path, root: Path, common: Path) -> None:
 
 
 def _git(args: list[str], cwd: Path) -> str:
-    res = run_sync(["git", *args], cwd=cwd)
+    # Hooks off: a relative core.hooksPath resolves inside the worktree, i.e. the PR's own files, so
+    # checking the PR out would otherwise run a post-checkout hook the PR author wrote, unsandboxed.
+    res = run_sync(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd)
     if res.returncode != 0:
         raise ScopeError(res.stderr.strip() or f"git {' '.join(args)} failed")
     return res.stdout
