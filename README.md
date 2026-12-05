@@ -31,6 +31,7 @@ aeview run          # review your current changes (auto mode); exit 1 if anythin
 - [Quickstart](#quickstart)
 - [Scopes — what to review](#scopes--what-to-review)
 - [Reviewers](#reviewers)
+- [Sharing reviewers](#sharing-reviewers)
 - [Auto mode, activation & `.aeviewignore`](#auto-mode-activation--aeviewignore)
 - [Harnesses](#harnesses)
 - [Deduplication](#deduplication)
@@ -206,6 +207,7 @@ Frontmatter fields:
 | `name` | yes | Must equal the directory name. |
 | `description` | no | One line, shown by `aeview reviewers`. |
 | `harnesses` | no | List of `{ harness, model, thinking? }`. **Omit** to use the global `fallbackReviewerHarnesses`. |
+| `override-harnesses` | no | Same shape; wins over `harnesses:`. Yours to set on a reviewer you [installed](#overriding-an-installed-reviewers-harnesses) — it survives updates. |
 | `auto-activate-paths` | no | Globs that opt this reviewer into [auto mode](#auto-mode-activation--aeviewignore). |
 | `custom-schemas` | no | Reshape or drop a finding's descriptive slots. See [Customizing the finding schema](#customizing-the-finding-schema). |
 
@@ -268,6 +270,145 @@ custom-schemas:
 aeview init security                 # create .aeview/reviewers/security/REVIEWER.md
 aeview init security --with-harness  # also scaffold a harnesses: block
 ```
+
+## Sharing reviewers
+
+A reviewer is a directory, so you can share one through any git repository. `aeview add` installs
+reviewers from a repo (or a local directory) and records where each came from in a lock file.
+`check`, `update`, `install`, and `remove` work off that lock.
+
+```sh
+aeview add MarlzRana/aeview --list                      # what does this repo offer?
+aeview add MarlzRana/aeview                             # pick reviewers, then confirm
+aeview add MarlzRana/aeview@tests -p -y                 # one reviewer into ./.aeview, no prompts
+aeview add https://github.com/o/r/tree/main/catalog/python   # a nested catalog
+aeview check                                            # updates or local edits? (exit 1 if so)
+aeview update                                           # move to the latest upstream commit
+aeview install                                          # restore ./.aeview/reviewers-lock.json
+aeview remove tests -p
+```
+
+### Sources
+
+| Source | Example |
+|---|---|
+| GitHub shorthand | `owner/repo`, `owner/repo/sub/dir`, `owner/repo#v1.2.0`, `owner/repo@name` |
+| GitHub URL | `https://github.com/owner/repo`, `https://github.com/owner/repo/tree/<ref>/<dir>` |
+| GitLab-style URL | `https://gitlab.com/group/repo/-/tree/<ref>/<dir>` |
+| Any git URL | `git@host:owner/repo.git`, `ssh://…`, `https://host/owner/repo.git`, `file://…` (`#ref` allowed) |
+| Local directory | `./my-reviewers`, `/abs/path`, `~/reviewers` |
+
+`#ref` (or the `/tree/<ref>/` segment) picks a branch or tag — a branch with a slash in its name only
+works as `#feat/x` (e.g. `owner/repo/catalog#feat/x`); a full 40-character commit SHA **pins**
+the reviewer so `update` never moves it. `@name` always selects a reviewer (it never means a ref).
+Private repos use your existing git credential helper or SSH keys — aeview never reads a token, and
+a URL carrying credentials or a query string is rejected (it would land in a lock you may commit).
+For a GitHub HTTPS source that fails to authenticate, aeview retries once over SSH.
+
+### Discovery
+
+Discovery is **anchored and shallow**: it looks only at the directory the source points to.
+
+- If that directory has a `REVIEWER.md`, it *is* the one reviewer (named by its frontmatter).
+- Otherwise its reviewers are the immediate subdirectories of `.aeview/reviewers/`, `reviewers/`, and
+  the directory itself, in that priority order (a later same-named one is shadowed, with a warning).
+
+There's no recursive search: reach a nested catalog by pointing the source at it
+(`owner/repo/catalog/python` or a `/tree/<ref>/catalog/python` URL). Every discovered reviewer is
+validated exactly as `aeview run` would, and anything that links outside the source is skipped.
+
+### Choosing what and where
+
+- `@name`, `-r/--reviewer <name|glob>` (repeatable), or `--all` select reviewers. A source with exactly
+  one reviewer needs no selection. In a terminal, aeview shows a numbered list to pick from.
+- `-p/--project` installs into `./.aeview/reviewers/` (the current directory — commit it with
+  `./.aeview/reviewers-lock.json`); `-g/--global` into `~/.aeview/reviewers/`. There is **no default**:
+  without a flag, aeview asks in a terminal and errors otherwise.
+- Before installing, aeview shows each reviewer's harnesses, the globs it would **auto-run** on (a
+  reviewer with `auto-activate-paths` joins a bare `aeview run`), and its files, then asks to confirm.
+  `-y` skips every prompt; without a terminal, `-y` and an explicit selection are required.
+- A name already installed from the **same source** is reinstalled. A different source, or a
+  hand-written reviewer aeview doesn't manage, is refused unless you pass `--force`.
+  `--rename <name>` installs a single reviewer under another name.
+
+> **Only install reviewers from sources you trust.** A reviewer is a prompt that agents run with
+> read access to your machine and network access.
+
+### Updating, local edits, and restoring
+
+`aeview check` compares every installed reviewer with its source (both scopes unless `-p`/`-g`): exit
+`0` when everything is current, `1` when something has an update, has local edits, is missing, is
+gone upstream, or can no longer be installed from upstream, and `2` when a source is unreachable. `--json` gives the same as data.
+
+`aeview update [names…]` installs the latest content from each reviewer's ref, after showing what
+changes — including any change to its `harnesses:` or `auto-activate-paths`. A new upstream commit
+that doesn't touch a reviewer just moves its recorded commit.
+
+A reviewer whose files no longer match the lock is **modified**: `update` and `install` refuse to
+touch it and exit `2` (`--force` resets it to upstream). `update` also reinstalls a reviewer whose
+directory is missing. To keep your edits for good, delete the reviewer's entry from
+`reviewers-lock.json` — it becomes your own, and aeview leaves it alone.
+
+`aeview install` restores every reviewer in `./.aeview/reviewers-lock.json` (or the global lock with
+`-g`) at its **locked commit** and verifies it against the locked hash — for a fresh clone or CI. It
+never changes the lock. `aeview remove <names…>` deletes installed reviewers and their entries; it
+refuses reviewers aeview doesn't manage.
+
+### Overriding an installed reviewer's harnesses
+
+An installed reviewer's `harnesses:` belong to its publisher: they're covered by the lock hash, so
+an upstream change to them (say, a different model) shows up in `check`/`update` and is never
+silently applied. To run it on *your* harnesses, add `override-harnesses:` to its frontmatter:
+
+```yaml
+---
+name: security
+harnesses:                 # the publisher's — part of the hash
+  - { harness: codex, model: gpt-5.5 }
+override-harnesses:        # yours — not hashed, kept across updates
+  - { harness: claude-code, model: claude-opus-4-8 }
+---
+```
+
+`override-harnesses:` wins over `harnesses:`, which wins over `fallbackReviewerHarnesses`. It's
+excluded from the hash (so adding it isn't a local edit), carried into every update, and stripped
+from anything a source ships (a publisher can't pre-set yours). It lives in the installed
+`REVIEWER.md`, not the lock — so commit `.aeview/reviewers/` to share it; `aeview install` only
+recreates a missing reviewer from upstream.
+
+### Publishing reviewers
+
+Put reviewers in `reviewers/<name>/REVIEWER.md` (or `.aeview/reviewers/<name>/`, which is also what
+your own repo runs) with any supporting files beside them, and tag releases so people can pin
+`owner/repo#v1.0.0`. Keep a reviewer under 200 files and 2 MiB, and write its frontmatter in block
+style (one key per line, not `{name: …}`). Don't ship `override-harnesses:` — it's dropped on
+install. An update that no longer loads (bad frontmatter, a broken custom schema) is refused and
+leaves the installed copy alone.
+
+### Lock file content hash
+
+`reviewers-lock.json` (version 1) records, per reviewer: `source`, `source_type`
+(`github`/`git`/`local`), `url`, `ref` (omitted for the default branch), `commit`, `path` (the
+reviewer directory in the source), `source_name` (only under `--rename`), and `hash`. Entries are
+sorted and timestamp-free so concurrent branches merge cleanly. The `hash` is:
+
+1. Collect every file in the reviewer directory, leaving out `.git/`, `__pycache__/`, and
+   `.DS_Store`. A symlink counts as what it points to, but only if that stays inside the source.
+2. Give each file its `/`-separated path relative to the reviewer directory.
+3. For a text file (no NUL byte), replace each CRLF with LF. For the top-level `REVIEWER.md`, then
+   remove its top-level `override-harnesses:` entry (the key line through the last line of its
+   value) from the frontmatter.
+4. Sort the files by the UTF-8 bytes of their paths.
+5. For each file, feed `path`, a NUL byte, the content length in bytes as decimal ASCII, a NUL byte,
+   and the content into one SHA-256. The hash is `sha256:` + the lowercase hex digest.
+
+| Files | `hash` |
+|---|---|
+| none | `sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `REVIEWER.md` = `# hi\n` | `sha256:a56d972628623764d946fad6b2a2fa4f38309a52c77f14683af45b60f7a7a783` |
+| `REVIEWER.md` = `a\n`, `refs/b.md` = `b\n` | `sha256:6fb14f14e52b8868abd4d926fbac35343fbc148cc6008ecc4c561cab9eae7c23` |
+
+The last equals `printf 'REVIEWER.md\0002\000a\nrefs/b.md\0002\000b\n' | shasum -a 256`.
 
 ## Auto mode, activation & `.aeviewignore`
 
@@ -413,9 +554,14 @@ are camelCase; the JSON run artifacts (`report.json`, `review.json`) use snake_c
 | `aeview result [run-id]` | Print a finished run's **full** report; exit with its `0/1/2` code. |
 | `aeview resume <run-id>` | Re-run a run's non-`done` reviews against its frozen bundle, then re-merge. |
 | `aeview list` | Recent runs, newest first: id, time, scope, verdict, coverage. |
-| `aeview reviewers [name]` | List the reviewers visible here (walk-up), or show one's detail. |
+| `aeview reviewers [name]` | List the reviewers visible here (walk-up) and where each was installed from, or show one's detail. |
 | `aeview init <name>` | Scaffold a repo reviewer. `--with-harness` adds a `harnesses:` block. |
-| `aeview doctor` | Preflight: reviewer config, harness binaries + auth, and `gh`. Exits 1 on failure. |
+| `aeview add <source>` | Install reviewers from a repo or directory ([Sharing reviewers](#sharing-reviewers)). |
+| `aeview check` | Installed reviewers with updates or local edits. Exits `0/1/2`. |
+| `aeview update [names]` | Update installed reviewers to their source's latest content. |
+| `aeview install` | Restore the reviewers in the lock at their locked commits. |
+| `aeview remove <names>` | Remove installed reviewers. |
+| `aeview doctor` | Preflight: reviewer config, harness binaries + auth, reviewer lock files, and `gh`. Exits 1 on failure. |
 | `aeview version` | Print the version. |
 
 Common `run` flags: `--scope`, `--reviewers`, `--include-dirty`, `--allow-conflicts`,
