@@ -90,7 +90,15 @@ from .schema import (
 )
 from .scope import ResolvedScope, ScopeError, await_push_and_notice, parse_scope, repo_root
 from .scope import resolve as resolve_scope
-from .worktree import prepare_pr_worktree
+from .worktree import (
+    WorktreeBusyError,
+    WorktreeLease,
+    acquire_lease,
+    is_review_worktree,
+    pr_worktree_path,
+    prepare_pr_worktree,
+    repin_worktree,
+)
 
 app = typer.Typer(
     name="aeview",
@@ -143,6 +151,7 @@ def doctor() -> None:
 
 @app.command()
 def run(
+    ctx: typer.Context,
     scope: Annotated[
         str,
         typer.Option(
@@ -218,6 +227,7 @@ def run(
     """Run reviewers over a scope and emit a merged report."""
     cwd = Path.cwd()
     settings = load_settings()
+    run_id = new_run_id()
     try:
         names = _split_reviewers(reviewers)
         stype, value = parse_scope(scope)
@@ -229,7 +239,11 @@ def run(
             # The wait for a just-pushed head needs the user's branch; the worktree is detached, so
             # it's a no-op there. Run it here, before the fetch, so the fetch sees the pushed head.
             push_notice = None if dry_run else await_push_and_notice(cwd, value)
+            # Held from before the refresh until exit, so another run can't move the tree under us.
+            lease = acquire_lease(pr_worktree_path(cwd, value), value, None if dry_run else run_id)
+            _release_on_exit(ctx, lease)
             cwd, sha = prepare_pr_worktree(cwd, value)
+            lease.set_head(sha)
             pr_worktree = (value, sha)
             typer.echo(f"aeview: reviewing PR #{value} from worktree {cwd}", err=True)
         patch_text = _read_patch(value) if stype == "patch" else None
@@ -274,7 +288,6 @@ def run(
     if pr_target is not None:
         _sweep_stale_progress(pr_target, cwd)  # before prune: a pruned run's comment id is lost
     prune_runs(settings.retention)  # keep ~/.aeview/runs bounded — only ever on a real `run`
-    run_id = new_run_id()
     pr_post: PrPost | None = None
     progress: ProgressComment | None = None
     if pr_target is not None:
@@ -356,6 +369,22 @@ def _validate_post_comments(post_comments: bool, stype: str) -> None:
             f"--post-comments only works with --scope pr, but the scope is '{stype}'. "
             "Re-run with --scope pr to post the panel's review to that PR on GitHub, "
             "or drop --post-comments."
+        )
+
+
+def _release_on_exit(ctx: typer.Context, lease: WorktreeLease) -> None:
+    """Release a worktree lease when the command finishes, on every exit path (the context's
+    teardown also runs on typer.Exit and errors)."""
+    ctx.call_on_close(lambda: _release_lease(lease))
+
+
+def _release_lease(lease: WorktreeLease) -> None:
+    lease.release()
+    if lease.lost:
+        typer.echo(
+            "aeview: warning: this run stalled past its worktree lease and another run took the "
+            "worktree over, so its reviewers may have read files from a different commit",
+            err=True,
         )
 
 
@@ -1062,10 +1091,13 @@ def resume(
                 except OSError, ValueError:
                     continue
 
+            cwd = manifest.cwd or Path.cwd()
+            # Before taking ownership, so a busy worktree leaves the run untouched.
+            lease = _resume_worktree_lease(rid, manifest) if pending else None
+
             # Take ownership: mark running under this process so liveness tracks it; clear the
             # old finish. Drop the stale report so a crash mid-resume can't leave
             # `result`/`status --wait` returning the old run's verdict.
-            cwd = manifest.cwd or Path.cwd()
             store.clear_report()
             manifest.overall = "running"
             manifest.finished_at = None
@@ -1105,7 +1137,34 @@ def resume(
     except BaseException as exc:
         _abandon_progress(progress, exc)
         raise
+    finally:
+        if lease is not None:
+            _release_lease(lease)
     _emit_report(report, json_out)
+
+
+def _resume_worktree_lease(rid: str, manifest: RunManifest) -> WorktreeLease | None:
+    """A `--worktree` run's resume re-runs reviewers in the shared PR worktree, so it takes the same
+    lease, then moves the worktree back to the reviewed commit (a later run of the PR may have moved
+    it), so the frozen diff is reviewed against the files it was taken from."""
+    wt = manifest.cwd
+    if wt is None or not is_review_worktree(wt) or not wt.is_dir():
+        return None
+    number = str(manifest.pr.target.number) if manifest.pr else wt.name
+    try:
+        lease = acquire_lease(wt, number, rid)
+    except WorktreeBusyError as exc:
+        typer.echo(f"aeview: {exc}", err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+    if head := (manifest.pr.head_sha if manifest.pr else None):
+        try:
+            repin_worktree(wt, head)
+        except ScopeError as exc:
+            _release_lease(lease)
+            typer.echo(f"aeview: cannot resume run '{rid}': {exc}", err=True)
+            raise typer.Exit(EXIT_ERROR) from exc
+        lease.set_head(head)
+    return lease
 
 
 def _abandon_progress(progress: ProgressComment | None, exc: BaseException) -> None:

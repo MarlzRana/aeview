@@ -160,21 +160,29 @@ review from a detached worktree on the PR head instead:
 aeview run --scope pr:62 --worktree --post-comments
 ```
 
-aeview fetches `pull/<n>/head` from `origin`, then creates `~/.aeview/worktrees/<repo>-pr-<n>`, or
-moves it to the latest head if it already exists. The whole run (reviewer discovery,
-`.aeviewignore`, `DEDUPLICATION.md`, and the harnesses) happens inside it, so a PR that changes a
-reviewer is reviewed by its own version. The walk-up starts from the worktree, so it skips any
-`.aeview/` in the folders between your repo and home (e.g. `~/gh/org/.aeview/`); only the repo's
-own and `~/.aeview` apply. That also means the PR's author controls its review's
-config, so don't rely on `--worktree` for PRs from people you don't trust. Your checkout is
-untouched. Each PR gets one worktree,
-reused by every run and never deleted (remove it with `git worktree remove`, and its fetched head
-with `git update-ref -d refs/aeview/pr/<n>`), so `aeview resume`
-re-runs from the same directory. A later run of that PR moves the worktree forward, so resuming an
-older run reads the newer files, and two runs of the same PR at once share the one worktree. If the PR is pushed to while aeview is setting up, so the diff
-and the worktree are different commits, the run stops with an error before reviewing; re-run it.
-`--worktree` assumes `origin` hosts the PR, checks the PR out with git hooks disabled, and
-`--dry-run` still creates or refreshes the worktree.
+aeview fetches `pull/<n>/head` from `origin` (into `refs/aeview/pr/<n>`), then creates
+`~/.aeview/worktrees/<repo>-pr-<n>`, or moves it to the latest head if it already exists, discarding
+anything left in it. Your checkout is untouched. Git hooks and submodule recursion are disabled for
+the checkout.
+
+- **The whole run happens inside it**: reviewer discovery, `.aeviewignore`, `DEDUPLICATION.md`, and
+  the harnesses. So a PR that changes a reviewer is reviewed by its own version, and the PR's author
+  controls its review's config: don't rely on `--worktree` for PRs from people you don't trust. The
+  walk-up starts from the worktree, so `.aeview/` folders between your repo and home (e.g.
+  `~/gh/org/.aeview/`) don't apply; only the repo's own and `~/.aeview` do.
+- **The diff and the files are the same commit.** If the PR is pushed to while aeview is setting up,
+  the run stops with an error before reviewing; re-run it.
+- **One worktree per PR, reused and never deleted.** Remove it with `git worktree remove`, and its
+  fetched head with `git update-ref -d refs/aeview/pr/<n>`.
+- **A run leases the worktree** from before the refresh until it exits, in `<repo>-pr-<n>.lock` next
+  to it (outside the tree, so reviewers never see it). A second run of the same PR stops with an
+  error naming the run that holds it, rather than moving the tree under that run. The holder renews
+  the lease as it runs; once it expires (a hung or suspended run) or its process is gone, the next
+  run takes it over.
+- **`aeview resume`** of a `--worktree` run takes the same lease and moves the worktree back to the
+  commit that run reviewed, so a later run of the PR can't change what the resumed reviewers read.
+
+`--worktree` assumes `origin` hosts the PR, and `--dry-run` still creates or refreshes the worktree.
 
 ### Posting the review to a PR
 

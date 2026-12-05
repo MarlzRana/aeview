@@ -4,30 +4,51 @@
 detached worktree on the PR head gives them the PR's real files without touching the user's
 checkout. One worktree per (repo, PR), reused and refreshed on every run, never deleted — so a
 `resume` (which re-runs from the recorded cwd) still finds it.
+
+Runs of the same PR share that one tree, so a run holds a lease on it (`<worktree>.lock`, beside
+the tree so reviewers never see it and `git clean` never touches it) from before the refresh until
+it exits: another run can't move the tree under it. The holder renews the lease on a heartbeat; a
+lease that has expired (a hung or suspended holder) or whose holder process is gone is free.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import contextlib
+import fcntl
+import os
+import secrets
+import threading
+import time
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import IO
+
+from pydantic import ValidationError
 
 from .config import aeview_home
 from .process import run_sync
+from .runstore import now_iso, pid_alive
+from .schema import WorktreeLeaseHolder
 from .scope import ScopeError, repo_root
 
 _COMMON_DIR = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+LEASE_TTL_SECONDS = 60.0
 
 
 def worktrees_dir() -> Path:
     return aeview_home() / "worktrees"
 
 
+def pr_worktree_path(cwd: Path, number: str) -> Path:
+    """Where PR #n's worktree lives for the repo containing `cwd` (it may not exist yet)."""
+    return _locate(cwd, number)[2]
+
+
 def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
     """Create or refresh `~/.aeview/worktrees/<repo>-pr-<n>` on PR #n's head; return its path and
-    the checked-out commit."""
-    root = repo_root(cwd)
-    if root is None:
-        raise ScopeError("--worktree needs to run inside a git repository")
+    the checked-out commit. Hold the worktree's lease while calling this."""
+    root, common, wt = _locate(cwd, number)
     # A PR-private ref, not FETCH_HEAD: a concurrent fetch from this checkout (another PR's run)
     # would overwrite FETCH_HEAD between our fetch and the read of it.
     ref = f"refs/aeview/pr/{number}"
@@ -48,21 +69,156 @@ def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
             f"({fetch.stderr.strip() or 'git fetch failed'}). It assumes origin hosts the PR."
         )
     sha = _git(["rev-parse", f"{ref}^{{commit}}"], root).strip()
-    common = Path(_git(_COMMON_DIR, root).strip()).resolve()
-    wt = worktrees_dir() / f"{_repo_name(common)}-pr-{number}"
     if wt.exists():
-        _require_own_worktree(wt, root, common)
-        # The worktree is aeview-owned and reviewers are read-only, so anything local in it is
-        # stray: --force so edits can't block the move, and clean so a leftover untracked
-        # .aeviewignore or reviewer can't change the next run's config.
-        _git(["checkout", "--quiet", "--force", "--detach", sha], wt)
-        _git(["clean", "--quiet", "-ffdx"], wt)
+        _move_to(wt, sha, root, common)
     else:
         wt.parent.mkdir(parents=True, exist_ok=True)
         # --force replaces a registered-but-deleted copy of this path (and only it; `worktree prune`
         # would also forget the user's other missing worktrees, e.g. on an unmounted volume).
         _git(["worktree", "add", "--quiet", "--force", "--detach", str(wt), sha], root)
     return wt, sha
+
+
+def repin_worktree(wt: Path, sha: str) -> None:
+    """Move an existing review worktree back to `sha` (a resume's reviewed commit, which a later run
+    may have moved it off). Hold the worktree's lease while calling this."""
+    res = run_sync(["git", *_COMMON_DIR], cwd=wt)
+    if res.returncode != 0:
+        raise ScopeError(f"{wt} isn't a git worktree any more; re-run the review instead")
+    _move_to(wt, sha, wt, Path(res.stdout.strip()).resolve())
+
+
+def is_review_worktree(path: Path) -> bool:
+    return path.parent == worktrees_dir()
+
+
+# --- the lease ---------------------------------------------------------------------------
+
+
+class WorktreeBusyError(ScopeError):
+    pass
+
+
+@dataclass(slots=True)
+class WorktreeLease:
+    """A held lease on one review worktree, renewed by a daemon thread until `release()`. `lost`
+    means another run took it over after this one stalled past expiry."""
+
+    path: Path
+    holder: WorktreeLeaseHolder
+    lost: bool = False
+    _stop: threading.Event = field(default_factory=threading.Event)
+
+    def set_head(self, sha: str) -> None:
+        self.holder.head_sha = sha
+        self._renew()
+
+    def release(self) -> None:
+        self._stop.set()
+        with _locked(self.path) as fh:
+            if self._is_ours(_read(fh)):
+                _write(fh, None)
+
+    def _heartbeat(self) -> None:
+        while not self._stop.wait(LEASE_TTL_SECONDS / 3):
+            self._renew()
+
+    def _renew(self) -> None:
+        with _locked(self.path) as fh:
+            if not self._is_ours(_read(fh)):
+                # Taken over after this run stalled past expiry (e.g. a suspended laptop): stop
+                # claiming it; the tree may have moved under this run.
+                self.lost = True
+                self._stop.set()
+                return
+            self.holder.expires_at = time.time() + LEASE_TTL_SECONDS
+            _write(fh, self.holder)
+
+    def _is_ours(self, current: WorktreeLeaseHolder | None) -> bool:
+        return current is not None and current.token == self.holder.token
+
+
+def acquire_lease(wt: Path, number: str, run_id: str | None) -> WorktreeLease:
+    """Take PR #n's worktree lease, or raise WorktreeBusyError naming the live holder."""
+    path = wt.with_name(f"{wt.name}.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    holder = WorktreeLeaseHolder(
+        run_id=run_id,
+        pid=os.getpid(),
+        started_at=now_iso(),
+        expires_at=time.time() + LEASE_TTL_SECONDS,
+        token=secrets.token_hex(8),
+    )
+    with _locked(path) as fh:
+        current = _read(fh)
+        if current is not None and current.expires_at > time.time() and pid_alive(current.pid):
+            raise WorktreeBusyError(_busy_message(number, current))
+        _write(fh, holder)
+    lease = WorktreeLease(path, holder)
+    threading.Thread(target=lease._heartbeat, name=f"aeview-lease-{wt.name}", daemon=True).start()
+    return lease
+
+
+def _busy_message(number: str, holder: WorktreeLeaseHolder) -> str:
+    what = f"reviewing {holder.head_sha[:12]}" if holder.head_sha else "preparing it"
+    if holder.run_id:
+        return (
+            f"PR #{number}'s worktree is in use by run {holder.run_id[:8]} (pid {holder.pid}, "
+            f"{what}); wait with `aeview status {holder.run_id} --wait`, then re-run"
+        )
+    return (
+        f"PR #{number}'s worktree is in use by another aeview (pid {holder.pid}, {what}); "
+        "wait for it to finish, then re-run"
+    )
+
+
+@contextlib.contextmanager
+def _locked(path: Path) -> Iterator[IO[str]]:
+    # Every read and write of the lease happens under this flock, so the in-place rewrite can't be
+    # read half-written. A write torn by SIGKILL parses as no lease, which is right for a dead
+    # holder. The file is never unlinked (that would race the flock on a replaced inode).
+    with path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield fh
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _read(fh: IO[str]) -> WorktreeLeaseHolder | None:
+    fh.seek(0)
+    try:
+        return WorktreeLeaseHolder.model_validate_json(fh.read())
+    except ValidationError:
+        return None  # empty (released), torn, or foreign: no live holder
+
+
+def _write(fh: IO[str], holder: WorktreeLeaseHolder | None) -> None:
+    fh.seek(0)
+    fh.truncate()
+    if holder is not None:
+        fh.write(holder.model_dump_json())
+    fh.flush()
+
+
+# --- git ---------------------------------------------------------------------------------
+
+
+def _locate(cwd: Path, number: str) -> tuple[Path, Path, Path]:
+    root = repo_root(cwd)
+    if root is None:
+        raise ScopeError("--worktree needs to run inside a git repository")
+    common = Path(_git(_COMMON_DIR, root).strip()).resolve()
+    return root, common, worktrees_dir() / f"{_repo_name(common)}-pr-{number}"
+
+
+def _move_to(wt: Path, sha: str, root: Path, common: Path) -> None:
+    _require_own_worktree(wt, root, common)
+    # The worktree is aeview-owned and reviewers are read-only, so anything local in it is stray:
+    # --force so edits can't block the move, and clean so a leftover untracked .aeviewignore or
+    # reviewer can't change the next run's config.
+    _git(["checkout", "--quiet", "--force", "--detach", sha], wt)
+    _git(["clean", "--quiet", "-ffdx"], wt)
 
 
 def _repo_name(common: Path) -> str:

@@ -357,6 +357,20 @@ class PrPost(BaseModel):
     review_url: str | None = None
 
 
+class WorktreeLeaseHolder(BaseModel):
+    """The holder of a `--worktree` review worktree's lease, in `<worktree>.lock`. `token` tells two
+    leases taken by one process (or a reused pid) apart; `run_id` is None for a dry run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str | None
+    pid: int
+    head_sha: str | None = None
+    started_at: str
+    expires_at: float  # epoch seconds
+    token: str
+
+
 class RunManifest(BaseModel):
     """Orchestrator-owned, written to run.json. Run-level only, no per-review status."""
 

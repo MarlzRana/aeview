@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
+from aeview import worktree
 from aeview.cli import app
 from aeview.config import runs_dir
+from aeview.runstore import RunStore
+from aeview.schema import WorktreeLeaseHolder
 from aeview.scope import ScopeError
-from aeview.worktree import prepare_pr_worktree, worktrees_dir
+from aeview.worktree import (
+    WorktreeBusyError,
+    acquire_lease,
+    prepare_pr_worktree,
+    worktrees_dir,
+)
 from conftest import commit, git, make_reviewer
 
 
@@ -317,7 +328,7 @@ def test_run_worktree_normalizes_the_pr_number(aeview_home, pr_repo, stub_gh, mo
         app, ["run", "--scope", "pr:007", "--worktree", "--reviewers", "default", "--dry-run"]
     )
     assert result.exit_code == 0, result.output
-    assert [p.name for p in worktrees_dir().iterdir()] == ["repo-pr-7"]
+    assert [p.name for p in worktrees_dir().iterdir() if p.is_dir()] == ["repo-pr-7"]
 
 
 def test_run_worktree_waits_for_a_push_from_the_users_checkout(
@@ -372,3 +383,144 @@ def test_resume_of_a_worktree_run_reruns_from_the_worktree(
     resumed = CliRunner().invoke(app, ["resume", store.run_id])
     assert resumed.exit_code == 1, resumed.output
     assert cwds and set(cwds) == {str(worktrees_dir() / "repo-pr-7")}
+
+
+# --- the worktree lease -------------------------------------------------------------------
+
+
+def lock_path() -> Path:
+    return worktrees_dir() / "repo-pr-7.lock"
+
+
+def plant_lease(*, pid: int, expires_in: float, run_id: str | None = "a" * 36) -> None:
+    lock_path().parent.mkdir(parents=True, exist_ok=True)
+    holder = WorktreeLeaseHolder(
+        run_id=run_id,
+        pid=pid,
+        head_sha="b" * 40,
+        started_at="2026-12-05T00:00:00Z",
+        expires_at=time.time() + expires_in,
+        token="someone-else",
+    )
+    lock_path().write_text(holder.model_dump_json())
+
+
+def dead_pid() -> int:
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+def run_worktree(*extra: str):
+    return CliRunner().invoke(
+        app, ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default", *extra]
+    )
+
+
+def test_the_lease_lives_beside_the_worktree_and_is_released(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
+    monkeypatch.chdir(pr_repo)
+    result = run_worktree("--json")
+    assert result.exit_code == 1, result.output
+    wt = worktrees_dir() / "repo-pr-7"
+    assert git(wt, "status", "--porcelain", "--ignored") == ""  # reviewers never see the lease
+    assert lock_path().exists() and lock_path().read_text() == ""  # released, file kept
+
+
+def test_a_live_lease_refuses_a_second_run_of_the_pr(aeview_home, pr_repo, stub_gh, monkeypatch):
+    plant_lease(pid=os.getppid(), expires_in=60)
+    monkeypatch.chdir(pr_repo)
+    result = run_worktree("--dry-run")
+    assert result.exit_code == 2
+    assert (
+        "PR #7's worktree is in use by run aaaaaaaa (pid "
+        f"{os.getppid()}, reviewing bbbbbbbbbbbb); wait with `aeview status {'a' * 36} --wait`"
+    ) in result.stderr
+    assert not (worktrees_dir() / "repo-pr-7").exists()  # the holder's tree was never touched
+
+
+def test_a_dry_runs_lease_names_no_run(aeview_home, pr_repo, stub_gh, monkeypatch):
+    plant_lease(pid=os.getppid(), expires_in=60, run_id=None)
+    monkeypatch.chdir(pr_repo)
+    result = run_worktree("--dry-run")
+    assert result.exit_code == 2
+    assert "in use by another aeview (pid" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("pid", "expires_in"),
+    [(os.getppid(), -1), (None, 60)],
+    ids=["expired-but-alive", "holder-dead"],
+)
+def test_an_expired_or_orphaned_lease_is_taken_over(
+    aeview_home, pr_repo, stub_gh, monkeypatch, pid, expires_in
+):
+    plant_lease(pid=pid or dead_pid(), expires_in=expires_in)
+    monkeypatch.chdir(pr_repo)
+    result = run_worktree("--dry-run")
+    assert result.exit_code == 0, result.output
+
+
+def test_the_heartbeat_renews_the_lease(aeview_home, pr_repo, monkeypatch):
+    monkeypatch.setattr(worktree, "LEASE_TTL_SECONDS", 0.3)
+    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+    first = lease.holder.expires_at
+    time.sleep(0.5)
+    renewed = WorktreeLeaseHolder.model_validate_json(lock_path().read_text())
+    assert renewed.token == lease.holder.token and renewed.expires_at > first
+    lease.release()
+    assert lock_path().read_text() == ""
+
+
+def test_a_taken_over_lease_is_reported_lost_and_left_alone(aeview_home, pr_repo):
+    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+    plant_lease(pid=os.getppid(), expires_in=60)  # another run took it after we stalled
+    lease.set_head("c" * 40)
+    assert lease.lost
+    lease.release()
+    assert WorktreeLeaseHolder.model_validate_json(lock_path().read_text()).token == "someone-else"
+    with pytest.raises(WorktreeBusyError):
+        acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+
+
+def _worktree_run_with_a_failed_review(pr_repo, monkeypatch) -> RunStore:
+    monkeypatch.setenv("AEVIEW_GH_HEAD_SHA", git(pr_repo, "rev-parse", "pr").strip())
+    monkeypatch.chdir(pr_repo)
+    result = run_worktree("--json")
+    store = RunStore(json.loads(result.stdout)["run_id"])
+    [review] = store.read_reviews()
+    review.status = "failed"
+    store.write_review(review)
+    return store
+
+
+def test_resume_refuses_a_busy_worktree_without_taking_the_run(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    store = _worktree_run_with_a_failed_review(pr_repo, monkeypatch)
+    before = store.read_manifest().overall
+    plant_lease(pid=os.getppid(), expires_in=60)
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 2
+    assert "PR #7's worktree is in use by run" in resumed.stderr
+    assert store.read_manifest().overall == before  # never marked running
+
+
+def test_resume_repins_the_worktree_to_the_reviewed_commit(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
+):
+    store = _worktree_run_with_a_failed_review(pr_repo, monkeypatch)
+    reviewed = git(pr_repo, "rev-parse", "pr").strip()
+    git(pr_repo, "checkout", "-q", "pr")
+    commit(pr_repo, "pr_file.py", "x = 3\n", "later push")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+    wt, moved = prepare_pr_worktree(pr_repo, "7")  # a later run of the PR moved the worktree
+    assert moved != reviewed
+
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 1, resumed.output
+    assert wt_head(wt) == reviewed
+    assert (wt / "pr_file.py").read_text() == "x = 1\n"
