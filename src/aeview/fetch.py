@@ -8,6 +8,7 @@ SSH setup does the authenticating — aeview never reads or records a token.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import tempfile
@@ -69,9 +70,22 @@ class Remote:
     commit: str
 
 
+@functools.cache
+def _user_ssh_command() -> bool:
+    """Whether the user configured how git runs ssh (env or `core.sshCommand`): then theirs wins."""
+    if "GIT_SSH_COMMAND" in os.environ or "GIT_SSH" in os.environ:
+        return True
+    res = run_sync(["git", "config", "--get", "core.sshCommand"], timeout=10)
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
 def _git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _REPO_LOCAL_ENV}
-    return env | _GIT_ENV
+    env = {k: v for k, v in os.environ.items() if k not in _REPO_LOCAL_ENV} | _GIT_ENV
+    if not _user_ssh_command():
+        # GIT_TERMINAL_PROMPT only silences git's own prompts; BatchMode stops ssh's (host-key
+        # confirmation, key passphrase) so the SSH fallback fails fast instead of hanging.
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+    return env
 
 
 def _git(args: list[str], cwd: Path | None = None) -> str:
@@ -109,13 +123,11 @@ def resolve_remote(url: str, ref: str | None) -> Remote:
     commit SHA is a pin: it resolves to itself without asking the remote."""
     if is_commit_sha(ref):
         return Remote(url=url, commit=ref)
+    patterns = ["HEAD"]
+    if ref is not None:
+        patterns = [f"refs/heads/{ref}", f"refs/tags/{ref}", f"refs/tags/{ref}^{{}}"]
     errors: list[str] = []
     for candidate in candidate_urls(url):
-        patterns = (
-            ["HEAD"]
-            if ref is None
-            else [f"refs/heads/{ref}", f"refs/tags/{ref}", f"refs/tags/{ref}^{{}}"]
-        )
         try:
             listing = _git(["ls-remote", "--", candidate, *patterns])
         except FetchError as exc:

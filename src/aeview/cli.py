@@ -1211,7 +1211,7 @@ def reviewers(
             inst = r["installed"]
             commit = f"@{inst['commit'][:7]}" if inst["commit"] else ""
             state = "" if inst["status"] == "ok" else f" ({inst['status']})"
-            typer.echo(f"  installed from: {inst['from']}{commit}{state}")
+            typer.echo(f"  installed from: {installui.plain(inst['from'])}{commit}{state}")
         if r["ok"]:
             typer.echo(f"  harnesses: {', '.join(r['harnesses']) or '(none)'}")
         else:
@@ -1299,8 +1299,14 @@ _ForceOpt = Annotated[
 
 
 def _fail(message: str) -> NoReturn:
-    typer.echo(f"aeview: {message}", err=True)
+    _warn(message)
     raise typer.Exit(EXIT_ERROR)
+
+
+def _warn(message: str) -> None:
+    # Messages here can carry source/lock-controlled text (dir names, frontmatter values quoted
+    # in validation errors), so control characters are stripped like on the rich screens.
+    typer.echo(f"aeview: {installui.plain(message)}", err=True)
 
 
 def _flagged_scope(project: bool, global_: bool, cwd: Path) -> Scope | None:
@@ -1378,7 +1384,7 @@ def _select_candidates(
             if any(ch in sel for ch in "*?["):
                 matches = [c for c in valid if fnmatch.fnmatchcase(c.name, sel)]
                 if not matches:
-                    typer.echo(f"aeview: warning: '{sel}' matched no reviewers", err=True)
+                    _warn(f"warning: '{sel}' matched no reviewers")
                 chosen += matches
                 continue
             candidate = by_name.get(sel)
@@ -1448,7 +1454,7 @@ def add(
                 installui.render_catalog(installui.out(), tree, catalog)
                 return
             for warning in catalog.warnings:
-                typer.echo(f"aeview: warning: {warning}", err=True)
+                _warn(f"warning: {warning}")
             selected = _select_candidates(catalog, parsed, tree, reviewer or [], all_)
             if rename is not None and len(selected) != 1:
                 _fail("--rename needs exactly one selected reviewer")
@@ -1472,7 +1478,7 @@ def _add_into(
         conflicts = [i.conflict for i in items if i.conflict]
         if conflicts:
             for conflict in conflicts:
-                typer.echo(f"aeview: {conflict}", err=True)
+                _warn(conflict)
             raise typer.Exit(EXIT_ERROR)
         if _needs_confirm(yes, "install"):
             console = installui.err()
@@ -1486,7 +1492,7 @@ def _add_into(
                 installer.add_one(scope, lock, tree, item, settings)
             except installer.INSTALL_ERRORS as exc:
                 failed = True
-                typer.echo(f"aeview: {item.name}: {exc}", err=True)
+                _warn(f"{item.name}: {exc}")
                 continue
             write_lock(scope, lock)
             typer.echo(f"installed {item.name} -> {_display_path(scope.reviewers_dir / item.name)}")
@@ -1554,6 +1560,9 @@ def update(
     upstream that's unreachable, gone, or no longer installable)."""
     scope = _mutation_scope(project, global_, Path.cwd(), "update")
     settings = load_settings()
+    if not scope.lock_path.exists():
+        typer.echo(f"no installed reviewers in {scope.label}")
+        return
     with _mutating(scope) as lock:
         try:
             selected = installer.select_entries(lock, names)
@@ -1586,6 +1595,9 @@ def install(
     """Restore the reviewers recorded in ./.aeview/reviewers-lock.json (or the global lock with -g)
     at their locked commits, verifying each against its locked hash. Never changes the lock."""
     scope = scope_for("global" if global_ else "project", Path.cwd())
+    if not scope.lock_path.exists():
+        typer.echo(f"no reviewers in {_display_path(scope.lock_path)}")
+        return
     with _mutating(scope) as lock:
         if not lock.reviewers:
             typer.echo(f"no reviewers in {_display_path(scope.lock_path)}")
@@ -1593,7 +1605,7 @@ def install(
         results = installer.restore(scope, lock, load_settings(), force=force)
     for result in results:
         if result.action is None:
-            typer.echo(f"aeview: {result.name}: {result.error}", err=True)
+            _warn(f"{result.name}: {result.error}")
         else:
             typer.echo(f"{result.action} {result.name}")
     if any(r.action is None for r in results):
@@ -1609,11 +1621,13 @@ def remove(
 ) -> None:
     """Remove installed reviewers (dir + lock entry); unmanaged reviewers are refused."""
     scope = _mutation_scope(project, global_, Path.cwd(), "remove from")
+    if not scope.lock_path.exists():
+        _fail(f"nothing is installed in {scope.reviewers_dir}")
     with _mutating(scope) as lock:
         plan = installer.plan_remove(scope, lock, names)
         if plan.errors:
             for error in plan.errors:
-                typer.echo(f"aeview: {error}", err=True)
+                _warn(error)
             raise typer.Exit(EXIT_ERROR)
         if _needs_confirm(yes, "remove"):
             question = f"Remove {', '.join(plan.names)} from {scope.label}?"

@@ -345,7 +345,8 @@ changes — including any change to its `harnesses:` or `auto-activate-paths`. A
 that doesn't touch a reviewer just moves its recorded commit.
 
 A reviewer whose files no longer match the lock is **modified**: `update` and `install` refuse to
-overwrite it (`--force` does). To keep your edits for good, delete the reviewer's entry from
+touch it and exit `2` (`--force` resets it to upstream). `update` also reinstalls a reviewer whose
+directory is missing. To keep your edits for good, delete the reviewer's entry from
 `reviewers-lock.json` — it becomes your own, and aeview leaves it alone.
 
 `aeview install` restores every reviewer in `./.aeview/reviewers-lock.json` (or the global lock with

@@ -8,7 +8,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pydantic import ValidationError
@@ -18,6 +18,7 @@ from .runstore import atomic_write_text
 from .schema import ReviewerLock
 
 LOCK_FILE = "reviewers-lock.json"
+_GIT_URL_PREFIXES = ("https://", "ssh://", "git@", "file://")
 ScopeKind = Literal["project", "global"]
 
 
@@ -74,6 +75,13 @@ def read_lock(scope: Scope) -> ReviewerLock:
                 not SAFE_REVIEWER_NAME.fullmatch(value) or value in RESERVED_REVIEWER_NAMES
             ):
                 raise LockError(f"{scope.lock_path} has an invalid reviewer name {value!r}")
+        # `path` is joined onto a checkout and `url` handed to git: keep the one relative and
+        # inside, and the other on the transports `aeview add` itself records (never `ext::`).
+        parts = PurePosixPath(entry.path).parts
+        if entry.path.startswith("/") or ".." in parts or "\\" in entry.path:
+            raise LockError(f"{scope.lock_path}: '{name}' has an unsafe path {entry.path!r}")
+        if entry.source_type != "local" and not entry.url.startswith(_GIT_URL_PREFIXES):
+            raise LockError(f"{scope.lock_path}: '{name}' has an unsupported url {entry.url!r}")
     return lock
 
 

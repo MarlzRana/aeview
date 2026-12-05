@@ -126,3 +126,32 @@ def test_all_candidates_failing_reports_each(monkeypatch):
     monkeypatch.setattr(fetch, "_git", fake_git)
     with pytest.raises(FetchError, match="https://github.com/o/r.git: denied; git@github.com"):
         resolve_remote("https://github.com/o/r.git", None)
+
+
+def test_git_timeouts_become_fetch_errors(monkeypatch):
+    from aeview.process import TIMED_OUT, ProcResult
+
+    monkeypatch.setattr(fetch, "run_sync", lambda *a, **k: ProcResult(TIMED_OUT, "", ""))
+    with pytest.raises(FetchError, match="timed out"):
+        resolve_remote("file:///nowhere", None)
+
+
+def test_ext_transport_is_refused(tmp_path):
+    marker = tmp_path / "pwned"
+    with pytest.raises(FetchError):
+        resolve_remote(f"ext::sh -c touch% {marker}", None)
+    assert not marker.exists()
+
+
+def test_ssh_runs_in_batch_mode_unless_the_user_configured_ssh(monkeypatch):
+    fetch._user_ssh_command.cache_clear()
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.delenv("GIT_SSH", raising=False)
+    from aeview.process import ProcResult
+
+    monkeypatch.setattr(fetch, "run_sync", lambda *a, **k: ProcResult(1, "", ""))
+    assert fetch._git_env()["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
+    fetch._user_ssh_command.cache_clear()
+    monkeypatch.setenv("GIT_SSH_COMMAND", "my-ssh")
+    assert fetch._git_env()["GIT_SSH_COMMAND"] == "my-ssh"
+    fetch._user_ssh_command.cache_clear()

@@ -96,11 +96,11 @@ class ReviewerFrontMatter(BaseModel):
         # One boundary check for the whole "harnesses present ⇒ non-empty" rule: a given key
         # (null or []) is almost always a mistake, so reject it; only an *omitted* key (absent
         # from model_fields_set) falls through to the next source downstream.
-        for field_name, key in (
-            ("harnesses", "harnesses"),
-            ("override_harnesses", "override-harnesses"),
+        for field_name, key, value in (
+            ("harnesses", "harnesses", self.harnesses),
+            ("override_harnesses", "override-harnesses", self.override_harnesses),
         ):
-            if field_name in self.model_fields_set and not getattr(self, field_name):
+            if field_name in self.model_fields_set and not value:
                 raise ValueError(
                     f"`{key}:` is present but empty; list at least one harness or remove the key"
                 )

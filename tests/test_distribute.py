@@ -666,3 +666,110 @@ def test_reviewer_detail_names_the_harness_source(project, extra, expected):
     (d / "REVIEWER.md").write_text(_md("rev", extra=extra))
     assert json.loads(_run("reviewers", "rev", "--json").output)["harness_source"] == expected
     assert f"harnesses (from {expected}):" in _run("reviewers", "rev").output
+
+
+# --- cycle-3 review fixes -----------------------------------------------------------------------
+
+
+def test_update_restores_a_missing_reviewer_at_an_unchanged_commit(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    shutil.rmtree(_installed(project, "perf").parent)
+    res = _run("update", "-p", "-y")
+    assert res.exit_code == 0, res.output
+    assert _installed(project, "perf").exists()
+    assert _run("check", "-p").exit_code == 0
+
+
+def test_update_refuses_local_edits_even_without_upstream_change(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    _installed(project, "perf").write_text(_md("perf", body="EDIT"))
+    res = _run("update", "-p", "-y")
+    assert res.exit_code == 2 and "has local edits" in res.output
+    assert _run("update", "-p", "-y", "--force").exit_code == 0  # resets to upstream
+    assert "EDIT" not in _installed(project, "perf").read_text()
+
+
+def test_force_replaces_an_unreadable_installed_reviewer(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    _installed(project, "perf").write_bytes(b"---\nname: perf\n---\n\xff\xfe broken\n")
+    assert _run("install").exit_code == 2  # modified: refused without --force
+    assert _run("install", "--force").exit_code == 0
+    assert _run("check", "-p").exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("path", "../outside", "unsafe path"),
+        ("path", "/etc", "unsafe path"),
+        ("url", "ext::sh -c touch% /tmp/pwned", "unsupported url"),
+    ],
+)
+def test_lock_with_unsafe_path_or_url_is_rejected(upstream, project, field, value, message):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    lock_path = project / ".aeview" / "reviewers-lock.json"
+    data = json.loads(lock_path.read_text())
+    data["reviewers"]["perf"][field] = value
+    lock_path.write_text(json.dumps(data))
+    for cmd in (["install"], ["check", "-p"]):
+        res = _run(*cmd)
+        assert res.exit_code == 2 and message in res.output
+
+
+def test_running_from_home_targets_global_without_asking(upstream, aeview_home, monkeypatch):
+    monkeypatch.chdir(aeview_home.parent)
+    res = _run("add", f"{upstream.url}@perf", "-y")
+    assert res.exit_code == 0, res.output
+    assert (aeview_home / "reviewers" / "perf" / "REVIEWER.md").exists()
+    assert "perf" in json.loads((aeview_home / "reviewers-lock.json").read_text())["reviewers"]
+
+
+@pytest.mark.parametrize("new_name", ["yes", "null"])
+def test_rename_to_a_yaml_keyword_stays_a_string(upstream, project, new_name):
+    assert _run("add", f"{upstream.url}@perf", "--rename", new_name, "-p", "-y").exit_code == 0
+    assert f'name: "{new_name}"' in _installed(project, new_name).read_text()
+    settings = Settings(fallback_reviewer_harnesses=[HarnessInstance(harness="codex", model="m")])
+    assert resolve_reviewer(new_name, project, settings).name == new_name
+
+
+def test_check_reports_a_missing_reviewer(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    shutil.rmtree(_installed(project, "perf").parent)
+    res = _run("check", "-p", "--json")
+    assert res.exit_code == 1 and json.loads(res.output)[0]["status"] == "missing"
+
+
+def test_noop_commands_create_no_aeview_dir(project):
+    for cmd in (["install"], ["update", "-p", "-y"]):
+        assert _run(*cmd).exit_code == 0
+    assert _run("remove", "x", "-p", "-y").exit_code == 2
+    assert not (project / ".aeview").exists()
+
+
+def test_all_with_a_selector_and_an_empty_glob_are_errors(upstream, project):
+    res = _run("add", upstream.url, "--all", "-r", "sec", "-p", "-y")
+    assert res.exit_code == 2 and "can't be combined" in res.output
+    res = _run("add", upstream.url, "-r", "zzz*", "-p", "-y")
+    assert res.exit_code == 2 and "matched no reviewers" in res.output
+    assert "nothing selected" in res.output
+
+
+def test_error_messages_strip_control_characters(upstream, project):
+    upstream.write("reviewers/evil\x1b[2J/REVIEWER.md", _md("evil\x1b[2J"))
+    upstream.commit()
+    res = _run("add", upstream.url, "-r", "evil*", "-p", "-y")
+    assert "\x1b[2J" not in res.output
+
+
+def test_install_restores_from_a_local_source(project):
+    vendor = project / "vendor" / "mine"
+    vendor.mkdir(parents=True)
+    (vendor / "REVIEWER.md").write_text(_md("mine"))
+    assert _run("add", "./vendor", "-p", "-y").exit_code == 0
+    shutil.rmtree(_installed(project, "mine").parent)
+    assert _run("install").exit_code == 0
+    assert _installed(project, "mine").exists()
+    shutil.rmtree(_installed(project, "mine").parent)
+    shutil.rmtree(project / "vendor")
+    res = _run("install")
+    assert res.exit_code == 2 and "is not a directory" in res.output

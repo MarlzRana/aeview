@@ -16,8 +16,9 @@ from pathlib import Path
 
 import yaml
 
+from .resolve import REVIEWER_FILE
+
 OVERRIDE_KEY = "override-harnesses"
-REVIEWER_FILE = "REVIEWER.md"
 EXCLUDED_DIRS = frozenset({".git", "__pycache__"})
 EXCLUDED_FILES = frozenset({".DS_Store"})
 _FENCE_OPEN = "---\n"

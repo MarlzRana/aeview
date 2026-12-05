@@ -19,10 +19,10 @@ from rich.text import Text
 
 from .catalog import Candidate, Catalog
 from .config import HarnessInstance
-from .contenthash import REVIEWER_FILE, ReviewerFilesError, reviewer_files
+from .contenthash import ReviewerFilesError, reviewer_files
 from .installer import AddItem, EntryStatus, SourceTree
 from .lockfile import Scope, ScopeKind
-from .resolve import ResolveError, ReviewerFrontMatter, parse_reviewer
+from .resolve import REVIEWER_FILE, ResolveError, ReviewerFrontMatter, parse_reviewer
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 TRUST_WARNING = (
@@ -43,8 +43,13 @@ def interactive() -> bool:
     return sys.stdin.isatty() and sys.stderr.isatty()
 
 
+def plain(value: object) -> str:
+    """`value` as a string with control characters stripped (for plain echoes of untrusted text)."""
+    return _CONTROL.sub("", str(value))
+
+
 def safe(value: object) -> Text:
-    return Text(_CONTROL.sub("", str(value)))
+    return Text(plain(value))
 
 
 def source_label(tree: SourceTree) -> Text:
@@ -216,15 +221,14 @@ def render_update_summary(console: Console, changed: list[EntryStatus], scope: S
         if new is None:
             harnesses, auto = _invalid(), _invalid()
         else:
-            new_h, new_auto = _harness_list(new.harnesses), "\n".join(new.auto_activate_paths or [])
-            harnesses, auto = safe(new_h), _auto_cell(new.auto_activate_paths)
-            if old is not None and _harness_list(old.harnesses) != new_h:
-                harnesses = _changed(_harness_list(old.harnesses), new_h)
-            if old is not None and (old.auto_activate_paths or []) != (
-                new.auto_activate_paths or []
-            ):
-                old_auto = "\n".join(old.auto_activate_paths or []) or "—"
-                auto = _changed(old_auto, new_auto or "—")
+            new_h, new_paths = _harness_list(new.harnesses), new.auto_activate_paths or []
+            harnesses, auto = safe(new_h), _auto_cell(new_paths)
+            if old is not None:
+                old_h, old_paths = _harness_list(old.harnesses), old.auto_activate_paths or []
+                if old_h != new_h:
+                    harnesses = _changed(old_h, new_h)
+                if old_paths != new_paths:
+                    auto = _changed("\n".join(old_paths) or "—", "\n".join(new_paths) or "—")
         if st.local == "modified":
             harnesses.append("\nlocal edits (needs --force)", style="red")
         table.add_row(safe(st.name), f"{old_commit} -> {new_commit}", harnesses, auto)

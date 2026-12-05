@@ -23,7 +23,6 @@ from typing import Literal, NamedTuple
 from .catalog import Candidate
 from .config import Settings
 from .contenthash import (
-    REVIEWER_FILE,
     ReviewerFilesError,
     extract_override,
     hash_reviewer_dir,
@@ -40,7 +39,7 @@ from .lockfile import (
     read_lock,
     scope_for,
 )
-from .resolve import SAFE_REVIEWER_NAME, ResolveError, load_reviewer
+from .resolve import REVIEWER_FILE, SAFE_REVIEWER_NAME, ResolveError, load_reviewer
 from .schema import LockSourceType, ReviewerLock, ReviewerLockEntry
 from .sources import ParsedSource
 
@@ -178,7 +177,12 @@ def _install_from(
     `override-harnesses:`. The staged copy must load exactly as `aeview run` would load it, so a
     broken upstream never replaces a working reviewer (or becomes the locked hash)."""
     existing = _target(scope, name) / REVIEWER_FILE
-    override = extract_override(existing.read_text(encoding="utf-8")) if existing.is_file() else ""
+    try:
+        override = extract_override(existing.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        # Missing, unreadable, or a layout we can't safely cut an override from: there's no
+        # override to carry, and only a forced (or missing-copy) replace gets here.
+        override = ""
     staged = _stage(scope, name)
     try:
         _materialize(src, root, staged, name, source_name, override)
@@ -202,12 +206,11 @@ def local_state(scope: Scope, name: str, entry: ReviewerLockEntry) -> LocalState
     path = _target(scope, name)
     if not path.exists():
         return "missing"
+    # No REVIEWER.md: other files may hold edits. An unhashable dir (unreadable, or a frontmatter
+    # layout the hash can't strip) can't match either. Either way, replacing it needs --force.
     if not (path / REVIEWER_FILE).is_file():
-        return "modified"  # other files may hold edits; replacing the dir needs --force
-    try:
-        return "ok" if hash_reviewer_dir(path) == entry.hash else "modified"
-    except ReviewerFilesError, ValueError:
-        return "modified"  # unreadable, or a frontmatter layout the hash can't strip
+        return "modified"
+    return "ok" if _hash_or_none(path) == entry.hash else "modified"
 
 
 class InstallInfo(NamedTuple):
@@ -374,7 +377,9 @@ def inspected(scope: Scope, lock: ReviewerLock, names: list[str]) -> Iterator[li
                 continue
             try:
                 remote = resolve_remote(url, ref)
-                if all(st.entry.commit == remote.commit for st in group):
+                # An intact copy at the remote's commit needs no checkout; a missing or modified
+                # one does, so `update` can restore it (forced, for a modified one).
+                if all(st.entry.commit == remote.commit and st.local == "ok" for st in group):
                     continue
                 root = stack.enter_context(checkout(remote.url, remote.commit))
             except FetchError as exc:
@@ -395,7 +400,7 @@ def _reviewer_src(root: Path, relpath: str) -> Path | None:
 
 def _assess(group: list[EntryStatus], root: Path, commit: str | None) -> None:
     for st in group:
-        if commit is not None and st.entry.commit == commit:
+        if commit is not None and st.entry.commit == commit and st.local == "ok":
             continue
         src = _reviewer_src(root, st.entry.path)
         if src is None:
@@ -415,17 +420,18 @@ def _assess(group: list[EntryStatus], root: Path, commit: str | None) -> None:
 def apply_update(
     scope: Scope, lock: ReviewerLock, st: EntryStatus, settings: Settings, *, force: bool
 ) -> None:
-    """Install `st`'s inspected upstream (inside its `inspected` block). Content-unchanged entries
-    only get their commit bumped; a modified local copy is an error without `force`."""
+    """Install `st`'s inspected upstream (inside its `inspected` block). An intact copy whose
+    content didn't change only gets its commit bumped; a missing copy is reinstalled; a modified
+    one is an error without `force` (and is reset to upstream with it)."""
+    if st.local == "modified" and not force:
+        st.apply_error = _modified_msg(st.name)
+        return
     up = st.upstream_src
     if up is None:
         return
-    if st.upstream == "current":
+    if st.upstream == "current" and st.local == "ok":
         if up.commit is not None:
             lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit})
-        return
-    if st.local == "modified" and not force:
-        st.apply_error = _modified_msg(st.name)
         return
     source_name = st.entry.source_name or st.name
     try:
@@ -433,7 +439,8 @@ def apply_update(
     except INSTALL_ERRORS as exc:
         st.apply_error = str(exc)
         return
-    lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit, "hash": digest})
+    commit = up.commit if up.commit is not None else st.entry.commit
+    lock.reviewers[st.name] = st.entry.model_copy(update={"commit": commit, "hash": digest})
     st.updated, st.local = True, "ok"
 
 

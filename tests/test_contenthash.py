@@ -177,3 +177,11 @@ def test_merge_key_override_is_refused():
     text = "---\nname: x\n<<: {override-harnesses: [{harness: codex, model: m}]}\n---\nb\n"
     with pytest.raises(FrontmatterLayoutError, match="indirectly"):
         strip_override(text)
+
+
+def test_crlf_reviewer_md_with_override_hashes_like_lf_without_it():
+    lf = _md("name: x\nharnesses: [{harness: codex, model: m}]")
+    crlf = splice_override(lf, _OVERRIDE).replace("\n", "\r\n")
+    assert hash_files([("REVIEWER.md", crlf.encode())]) == hash_files(
+        [("REVIEWER.md", lf.encode())]
+    )

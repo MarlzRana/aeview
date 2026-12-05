@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeIs
+from typing import Literal, TypeGuard
 from urllib.parse import unquote, urlsplit
 
 SourceType = Literal["github", "git", "local"]
@@ -42,7 +42,7 @@ class ParsedSource:
     selector: str | None = None  # the `@reviewer` part
 
 
-def is_commit_sha(ref: str | None) -> TypeIs[str]:
+def is_commit_sha(ref: str | None) -> TypeGuard[str]:
     return ref is not None and _COMMIT_SHA.fullmatch(ref) is not None
 
 
@@ -152,9 +152,9 @@ def parse_source(raw: str, cwd: Path) -> ParsedSource:
         return ParsedSource(type="local", url=str(path), display=base, selector=selector)
 
     base, ref, selector = _split_fragment(text)
-    if base.startswith(("https://", "http://")):
-        if base.startswith("http://"):
-            raise SourceError(f"'{base}': use https:// (plain http is not supported)")
+    if base.startswith("http://"):
+        raise SourceError(f"'{base}': use https:// (plain http is not supported)")
+    if base.startswith("https://"):
         return _parse_https(base, ref, selector)
     if base.startswith(("ssh://", "git@", "file://")):
         if base.startswith("ssh://") and urlsplit(base).password:
