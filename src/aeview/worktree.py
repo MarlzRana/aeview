@@ -33,7 +33,13 @@ from .schema import WorktreeLeaseHolder
 from .scope import ScopeError, repo_root
 
 _COMMON_DIR = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-_SAFE_CHECKOUT = (
+# Fetching and checking out the PR must not act on its contents outside the sandbox, or check out
+# less than all of it. Hooks off: a relative core.hooksPath resolves inside the worktree (or the
+# checkout aeview runs from), so a hook the PR author wrote would run. No submodule recursion: it
+# would clone whatever URLs the PR's .gitmodules names. No LFS filters: the PR's .lfsconfig would
+# point git-lfs at a server of the author's choosing (LFS files stay pointer files). No sparse
+# checkout: a repo's sparse patterns would hide PR files from reviewers while the head check passes.
+_SAFE_GIT = (
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -44,6 +50,10 @@ _SAFE_CHECKOUT = (
     "filter.lfs.process=",
     "-c",
     "filter.lfs.required=false",
+    "-c",
+    "core.sparseCheckout=false",
+    "-c",
+    "core.sparseCheckoutCone=false",
 )
 LEASE_TTL_SECONDS = 60.0
 
@@ -64,12 +74,15 @@ def prepare_pr_worktree(cwd: Path, number: str, lease: WorktreeLease) -> tuple[P
     # A PR-private ref, not FETCH_HEAD: a concurrent fetch from this checkout (another PR's run)
     # would overwrite FETCH_HEAD between our fetch and the read of it.
     ref = f"refs/aeview/pr/{number}"
+    # --no-write-fetch-head: FETCH_HEAD is the user's (a concurrent `git pull` merges it).
     fetch = run_sync(
         [
             "git",
+            *_SAFE_GIT,
             "fetch",
             "--quiet",
             "--no-recurse-submodules",
+            "--no-write-fetch-head",
             "origin",
             f"+pull/{number}/head:{ref}",
         ],
@@ -93,9 +106,13 @@ def prepare_pr_worktree(cwd: Path, number: str, lease: WorktreeLease) -> tuple[P
     return wt, sha
 
 
-def repin_worktree(wt: Path, sha: str, lease: WorktreeLease) -> None:
-    """Move an existing review worktree back to `sha` (a resume's reviewed commit, which a later run
-    may have moved it off) under `lease` (this worktree's)."""
+def repin_worktree(wt: Path, number: str, sha: str, lease: WorktreeLease) -> None:
+    """Move PR #n's existing review worktree back to `sha` (a resume's reviewed commit, which a
+    later run may have moved it off) under `lease` (this worktree's)."""
+    # `wt` comes from run.json, which may be damaged: only ever reset aeview's own path for this
+    # PR (the ownership check below can't tell one linked worktree of a repo from another).
+    if wt.parent != worktrees_dir() or not wt.name.endswith(f"-pr-{number}"):
+        raise ScopeError(f"{wt} isn't aeview's worktree for PR #{number}")
     res = run_sync(["git", *_COMMON_DIR], cwd=wt)
     if res.returncode != 0:
         raise ScopeError(f"{wt} isn't a git worktree any more; re-run the review instead")
@@ -187,11 +204,19 @@ def acquire_lease(wt: Path, number: str, run_id: str | None) -> WorktreeLease:
         expires_at=time.time() + LEASE_TTL_SECONDS,
         token=secrets.token_hex(8),
     )
-    with _locked(path) as fh:
-        current = _read(fh)
-        if current is not None and current.expires_at > time.time() and pid_alive(current.pid):
-            raise WorktreeBusyError(_busy_message(number, current))
-        _write(fh, holder)
+    try:
+        # Non-blocking: the holder keeps this flock for a whole (possibly long) checkout, and a
+        # second run should say the tree is busy rather than hang until it finishes.
+        with _locked(path, block=False) as fh:
+            current = _read(fh)
+            if current is not None and current.expires_at > time.time() and pid_alive(current.pid):
+                raise WorktreeBusyError(_busy_message(number, current))
+            _write(fh, holder)
+    except BlockingIOError as exc:
+        raise WorktreeBusyError(
+            f"PR #{number}'s worktree is being checked out by another aeview right now; "
+            "wait for it to finish, then re-run"
+        ) from exc
     lease = WorktreeLease(path, holder)
     lease._start_heartbeat()
     return lease
@@ -211,12 +236,12 @@ def _busy_message(number: str, holder: WorktreeLeaseHolder) -> str:
 
 
 @contextlib.contextmanager
-def _locked(path: Path) -> Iterator[IO[str]]:
+def _locked(path: Path, block: bool = True) -> Iterator[IO[str]]:
     # Every read and write of the lease happens under this flock, so the in-place rewrite can't be
     # read half-written. A write torn by SIGKILL parses as no lease, which is right for a dead
     # holder. The file is never unlinked (that would race the flock on a replaced inode).
     with path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX if block else fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             yield fh
         finally:
@@ -283,12 +308,7 @@ def _require_own_worktree(wt: Path, root: Path, common: Path) -> None:
 
 
 def _git(args: Sequence[str], cwd: Path) -> str:
-    # Checking out the PR must not act on its contents outside the sandbox. Hooks off: a relative
-    # core.hooksPath resolves inside the worktree, so a post-checkout hook the PR author wrote would
-    # run. No submodule recursion: it would clone whatever URLs the PR's .gitmodules names. No LFS
-    # filters: the PR's .lfsconfig would point git-lfs at a server of the author's choosing (LFS
-    # files stay pointer files).
-    res = run_sync(["git", *_SAFE_CHECKOUT, *args], cwd=cwd)
+    res = run_sync(["git", *_SAFE_GIT, *args], cwd=cwd)
     if res.returncode != 0:
         raise ScopeError(res.stderr.strip() or f"git {' '.join(args)} failed")
     return res.stdout

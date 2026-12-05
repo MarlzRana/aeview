@@ -122,6 +122,46 @@ def test_rerun_follows_a_force_pushed_pr_head(aeview_home, pr_repo):
     assert sha == rewritten != first and wt_head(wt) == rewritten
 
 
+def test_fetch_runs_no_hooks_and_leaves_fetch_head_alone(aeview_home, pr_repo, tmp_path):
+    marker = tmp_path / "hook-ran"
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "reference-transaction").write_text(f"#!/bin/sh\ntouch {marker}\n")
+    (hooks / "reference-transaction").chmod(0o755)
+    git(pr_repo, "config", "core.hooksPath", str(hooks))
+    fetch_head = pr_repo / ".git" / "FETCH_HEAD"
+    fetch_head.write_text("the user's own fetch\n")
+    prepare(pr_repo, "7")
+    assert not marker.exists()
+    assert fetch_head.read_text() == "the user's own fetch\n"  # a `git pull` here merges this
+
+
+def test_checkout_runs_no_lfs_filter(aeview_home, pr_repo, tmp_path):
+    # Stands in for git-lfs: any smudge filter must stay off, so the PR's .lfsconfig can't steer it.
+    marker = tmp_path / "smudged"
+    git(pr_repo, "config", "filter.lfs.smudge", f"sh -c 'touch {marker}; cat'")
+    git(pr_repo, "config", "filter.lfs.clean", "cat")
+    git(pr_repo, "config", "filter.lfs.required", "true")
+    git(pr_repo, "checkout", "-q", "pr")
+    (pr_repo / ".gitattributes").write_text("*.bin filter=lfs\n")
+    (pr_repo / "asset.bin").write_text("pointer\n")
+    git(pr_repo, "add", ".gitattributes", "asset.bin")
+    git(pr_repo, "commit", "-q", "-m", "lfs asset")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+    marker.unlink(missing_ok=True)  # the checkout back to main may have smudged too
+
+    wt, _ = prepare(pr_repo, "7")
+    assert (wt / "asset.bin").read_text() == "pointer\n"
+    assert not marker.exists()
+
+
+def test_checkout_ignores_the_repos_sparse_patterns(aeview_home, pr_repo):
+    git(pr_repo, "sparse-checkout", "set", "--no-cone", "/app.py")
+    wt, _ = prepare(pr_repo, "7")
+    assert (wt / "pr_file.py").exists()  # reviewers see every PR file
+
+
 def test_checkout_never_runs_hooks_from_the_pr(aeview_home, pr_repo, tmp_path):
     # With a relative hooksPath, git would look for hooks in the new worktree — the PR's files.
     marker = tmp_path / "hook-ran"
@@ -414,12 +454,18 @@ def lock_path() -> Path:
     return worktrees_dir() / "repo-pr-7.lock"
 
 
-def plant_lease(*, pid: int, expires_in: float, run_id: str | None = "a" * 36) -> None:
+def plant_lease(
+    *,
+    pid: int,
+    expires_in: float,
+    run_id: str | None = "a" * 36,
+    head_sha: str | None = "b" * 40,
+) -> None:
     lock_path().parent.mkdir(parents=True, exist_ok=True)
     holder = WorktreeLeaseHolder(
         run_id=run_id,
         pid=pid,
-        head_sha="b" * 40,
+        head_sha=head_sha,
         started_at="2026-12-05T00:00:00Z",
         expires_at=time.time() + expires_in,
         token="someone-else",
@@ -464,11 +510,38 @@ def test_a_live_lease_refuses_a_second_run_of_the_pr(aeview_home, pr_repo, stub_
 
 
 def test_a_dry_runs_lease_names_no_run(aeview_home, pr_repo, stub_gh, monkeypatch):
-    plant_lease(pid=os.getppid(), expires_in=60, run_id=None)
+    plant_lease(pid=os.getppid(), expires_in=60, run_id=None, head_sha=None)
     monkeypatch.chdir(pr_repo)
     result = run_worktree("--dry-run")
     assert result.exit_code == 2
-    assert "in use by another aeview (pid" in result.stderr
+    assert f"in use by another aeview (pid {os.getppid()}, preparing it)" in result.stderr
+
+
+def test_a_tree_mid_checkout_reads_busy_without_waiting(aeview_home, pr_repo):
+    lease = acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+    with lease.fenced("c" * 40):  # the holder is moving the tree right now
+        started = time.monotonic()
+        with pytest.raises(WorktreeBusyError, match="being checked out by another aeview"):
+            acquire_lease(worktrees_dir() / "repo-pr-7", "7", None)
+        assert time.monotonic() - started < 1
+    lease.release()
+
+
+def test_a_torn_lease_file_is_taken_over(aeview_home):
+    lock_path().parent.mkdir(parents=True)
+    lock_path().write_text('{"run_id": "a')  # a write cut short by SIGKILL
+    acquire_lease(worktrees_dir() / "repo-pr-7", "7", None).release()
+
+
+def test_run_worktree_fetch_failure_exits_cleanly(aeview_home, pr_repo, stub_gh, monkeypatch):
+    monkeypatch.chdir(pr_repo)
+    result = CliRunner().invoke(
+        app, ["run", "--scope", "pr:8", "--worktree", "--reviewers", "default"]
+    )
+    assert result.exit_code == 2
+    assert "couldn't fetch PR #8's head from origin" in result.stderr
+    assert not any(runs_dir().iterdir())
+    assert (worktrees_dir() / "repo-pr-8.lock").read_text() == ""
 
 
 @pytest.mark.parametrize(
@@ -574,10 +647,41 @@ def test_resume_repins_the_worktree_to_the_reviewed_commit(
     wt, moved = prepare(pr_repo, "7")  # a later run of the PR moved the worktree
     assert moved != reviewed
 
+    from aeview.harness import claude_code
+
+    held: list[WorktreeLeaseHolder] = []
+    real_query = claude_code.query
+
+    def query(*, prompt, options, transport=None):
+        held.append(WorktreeLeaseHolder.model_validate_json(lock_path().read_text()))
+        return real_query(prompt=prompt, options=options, transport=transport)
+
+    monkeypatch.setattr(claude_code, "query", query)
     resumed = CliRunner().invoke(app, ["resume", store.run_id])
     assert resumed.exit_code == 1, resumed.output
     assert wt_head(wt) == reviewed
     assert (wt / "pr_file.py").read_text() == "x = 1\n"
+    # Held by this resume, on the reviewed commit, while its reviewers run; released after.
+    assert held and {(h.run_id, h.head_sha) for h in held} == {(store.run_id, reviewed)}
+    assert lock_path().read_text() == ""
+
+
+def test_resume_only_ever_resets_aeviews_own_worktree_path(
+    aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # A damaged run.json pointing at one of the user's own linked worktrees must not get it reset.
+    store = _worktree_run_with_a_failed_review(pr_repo, monkeypatch)
+    users = tmp_path / "users-worktree"
+    git(pr_repo, "worktree", "add", "-q", "--detach", str(users), "pr")
+    (users / "work.txt").write_text("keep me\n")
+    manifest = store.read_manifest()
+    manifest.cwd = users
+    store.write_manifest(manifest)
+
+    resumed = CliRunner().invoke(app, ["resume", store.run_id])
+    assert resumed.exit_code == 2
+    assert "isn't aeview's worktree for PR #7" in resumed.stderr
+    assert (users / "work.txt").read_text() == "keep me\n"
 
 
 def test_resume_never_resets_a_tree_a_plain_run_started_in(

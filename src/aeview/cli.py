@@ -231,7 +231,7 @@ def run(
         names = _split_reviewers(reviewers)
         stype, value = parse_scope(scope)
         _validate_post_comments(post_comments, stype)
-        pr_worktree: tuple[str, str] | None = None  # (PR number, checked-out commit)
+        pr_worktree: _PrWorktree | None = None
         push_notice: str | None = None
         if worktree:
             value = _worktree_pr_number(stype, value)
@@ -242,7 +242,7 @@ def run(
             lease = acquire_lease(pr_worktree_path(cwd, value), value, None if dry_run else run_id)
             _release_on_exit(ctx, lease)
             cwd, sha = prepare_pr_worktree(cwd, value, lease)
-            pr_worktree = (value, sha)
+            pr_worktree = _PrWorktree(number=value, sha=sha)
             typer.echo(f"aeview: reviewing PR #{value} from worktree {cwd}", err=True)
         patch_text = _read_patch(value) if stype == "patch" else None
         plan = _plan_run(
@@ -262,7 +262,7 @@ def run(
         if pr_worktree:
             plan.worktree = True
             if not dry_run:
-                _require_worktree_head(*pr_worktree, plan.bundle.head_sha)
+                _require_worktree_head(pr_worktree.number, pr_worktree.sha, plan.bundle.head_sha)
         # Resolve (and require an open) PR before the fan-out, so --post-comments fails fast instead
         # of spending a whole panel only to find nowhere to post.
         pr_target = resolve_pr_target(cwd, value) if post_comments else None
@@ -370,6 +370,14 @@ def _validate_post_comments(post_comments: bool, stype: str) -> None:
             "Re-run with --scope pr to post the panel's review to that PR on GitHub, "
             "or drop --post-comments."
         )
+
+
+@dataclass(slots=True)
+class _PrWorktree:
+    """The PR a `--worktree` run checked out, and the commit its worktree is on."""
+
+    number: str
+    sha: str
 
 
 def _release_on_exit(ctx: typer.Context, lease: WorktreeLease) -> None:
@@ -1167,7 +1175,7 @@ def _resume_worktree_lease(rid: str, manifest: RunManifest) -> WorktreeLease | N
         typer.echo(f"aeview: {exc}", err=True)
         raise typer.Exit(EXIT_ERROR) from exc
     try:
-        repin_worktree(wt, pr.head_sha, lease)
+        repin_worktree(wt, str(pr.target.number), pr.head_sha, lease)
     except ScopeError as exc:
         _release_lease(lease)
         typer.echo(f"aeview: cannot resume run '{rid}': {exc}", err=True)
