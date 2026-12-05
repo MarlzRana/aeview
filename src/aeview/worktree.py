@@ -8,13 +8,14 @@ checkout. One worktree per (repo, PR), reused and refreshed on every run, never 
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from .config import aeview_home
 from .process import run_sync
 from .scope import ScopeError, repo_root
 
-_COMMON_DIR = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+_COMMON_DIR = ("rev-parse", "--path-format=absolute", "--git-common-dir")
 
 
 def worktrees_dir() -> Path:
@@ -68,7 +69,7 @@ def _require_same_repo(wt: Path, root: Path, common: Path) -> None:
         )
 
 
-def _git(args: list[str], cwd: Path) -> str:
+def _git(args: Sequence[str], cwd: Path) -> str:
     # Hooks off: a relative core.hooksPath resolves inside the worktree, i.e. the PR's own files, so
     # checking the PR out would otherwise run a post-checkout hook the PR author wrote, unsandboxed.
     res = run_sync(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd)

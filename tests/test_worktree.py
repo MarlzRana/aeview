@@ -187,6 +187,26 @@ def test_run_worktree_dry_run_resolves_reviewers_from_the_pr(
     assert (wt / "pr_file.py").exists()
 
 
+def test_run_worktree_ignores_the_users_checkout_config(aeview_home, pr_repo, stub_gh, monkeypatch):
+    # A reviewer only in the user's checkout doesn't apply, and the PR's .aeviewignore does.
+    make_reviewer(pr_repo, "mainonly")
+    monkeypatch.chdir(pr_repo)
+    args = ["run", "--scope", "pr:7", "--worktree", "--reviewers", "all", "--dry-run"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "pronly" in result.stdout and "mainonly" not in result.stdout
+
+    git(pr_repo, "checkout", "-q", "pr")
+    (pr_repo / ".aeviewignore").write_text("pr_file.py\n")  # the stub diff's only file
+    git(pr_repo, "add", ".aeviewignore")
+    git(pr_repo, "commit", "-q", "-m", "ignore pr_file")
+    push_pr_head(pr_repo)
+    git(pr_repo, "checkout", "-q", "main")
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2
+    assert "all changes matched .aeviewignore" in result.stderr
+
+
 def test_run_worktree_records_the_worktree_as_the_run_cwd(
     aeview_home, pr_repo, stub_claude, stub_gh, monkeypatch
 ):

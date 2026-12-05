@@ -170,7 +170,7 @@ config, so don't rely on `--worktree` for PRs from people you don't trust. Your 
 untouched. Each PR gets one worktree,
 reused by every run and never deleted (remove it with `git worktree remove`), so `aeview resume`
 re-runs from the same directory. A later run of that PR moves the worktree forward, so resuming an
-older run reads the newer files. If the PR is pushed to while aeview is setting up, so the diff
+older run reads the newer files, and two runs of the same PR at once share the one worktree. If the PR is pushed to while aeview is setting up, so the diff
 and the worktree are different commits, the run stops with an error before reviewing; re-run it.
 `--worktree` assumes `origin` hosts the PR, checks the PR out with git hooks disabled, and
 `--dry-run` still creates or refreshes the worktree.
