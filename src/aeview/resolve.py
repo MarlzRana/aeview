@@ -40,6 +40,7 @@ _MAX_FRAGMENT_DEPTH = 12
 # Cap the serialized fragment too: node-count alone doesn't bound a single huge scalar, and the
 # fragment is frozen (json.dumps) and embedded in every harness prompt.
 _MAX_FRAGMENT_BYTES = 10_000
+_MAX_FRAGMENT_FILE_BYTES = 256 * 1024
 
 
 HarnessSource = Literal["override-harnesses", "harnesses", "fallback"]
@@ -354,8 +355,15 @@ def _load_fragment(value: object, reviewer_dir: Path, slot: str) -> dict:
             f"custom-schemas.{slot}: schema path '{value}' escapes the reviewer directory"
         )
     try:
+        # Stat before reading: discovery loads reviewers from untrusted sources, and the fragment
+        # bounds below only apply after a full read + parse.
+        if path.stat().st_size > _MAX_FRAGMENT_FILE_BYTES:
+            raise ResolveError(
+                f"custom-schemas.{slot}: schema file '{value}' exceeds {_MAX_FRAGMENT_FILE_BYTES} "
+                f"bytes"
+            )
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ResolveError(
             f"custom-schemas.{slot}: cannot read schema file '{value}': {exc}"
         ) from exc

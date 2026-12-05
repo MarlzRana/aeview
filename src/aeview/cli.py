@@ -1368,6 +1368,12 @@ def _needs_confirm(yes: bool, verb: str) -> bool:
     return True
 
 
+def _warn_skipped_invalid(candidates: list[Candidate]) -> None:
+    for c in candidates:
+        if c.reviewer is None:
+            _warn(f"warning: skipping invalid reviewer '{c.name}': {c.error}")
+
+
 def _select_candidates(
     catalog: Catalog, parsed: ParsedSource, tree: SourceTree, reviewer: list[str], all_: bool
 ) -> list[Candidate]:
@@ -1380,6 +1386,9 @@ def _select_candidates(
         chosen: list[Candidate] = []
         for sel in selectors:
             if any(ch in sel for ch in "*?["):
+                _warn_skipped_invalid(
+                    [c for c in catalog.candidates if fnmatch.fnmatchcase(c.name, sel)]
+                )
                 matches = [c for c in valid if fnmatch.fnmatchcase(c.name, sel)]
                 if not matches:
                     _warn(f"warning: '{sel}' matched no reviewers")
@@ -1398,6 +1407,8 @@ def _select_candidates(
         return chosen
     if not valid:
         _fail(f"no valid reviewers in {parsed.display}")
+    if all_:
+        _warn_skipped_invalid(catalog.candidates)
     if all_ or len(valid) == 1:
         return valid
     if not installui.interactive():

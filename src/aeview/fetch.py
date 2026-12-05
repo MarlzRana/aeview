@@ -77,10 +77,10 @@ class Remote:
 
 
 @functools.cache
-def _configured_ssh_command() -> str | None:
-    """`core.sshCommand` as the caller's git sees it (repo-local config included). It's read here
-    because the temp checkout has no access to that repo's config."""
-    res = run_sync(["git", "config", "--get", "core.sshCommand"], timeout=10)
+def _configured_ssh_command(cwd: Path) -> str | None:
+    """`core.sshCommand` as git sees it from `cwd` (repo-local config included); cached per cwd.
+    It's read here because the temp checkout has no access to that repo's config."""
+    res = run_sync(["git", "config", "--get", "core.sshCommand"], cwd=cwd, timeout=10)
     if res.returncode != 0:
         return None
     return res.stdout.strip() or None
@@ -92,7 +92,7 @@ def _git_env() -> dict[str, str]:
         return env  # the user's own ssh setup wins
     # Carry the configured command into the temp checkout; otherwise BatchMode, because
     # GIT_TERMINAL_PROMPT only silences git's prompts, not ssh's (host key, passphrase).
-    env["GIT_SSH_COMMAND"] = _configured_ssh_command() or "ssh -o BatchMode=yes"
+    env["GIT_SSH_COMMAND"] = _configured_ssh_command(Path.cwd()) or "ssh -o BatchMode=yes"
     return env
 
 

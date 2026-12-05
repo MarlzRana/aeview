@@ -1523,11 +1523,13 @@ def test_an_unreadable_record_leaves_its_swap_untouched(upstream, project):
     reviewers = project / ".aeview" / "reviewers"
     (reviewers / ".perf.old-0123abcd").mkdir()
     (reviewers / ".perf.old-0123abcd" / "REVIEWER.md").write_text(_md("perf", body="BACKUP"))
-    (reviewers / ".perf.txn-0123abcd.json").write_text("{corrupt")
     scope = scope_for("project", project)
+    state = installer._txn_state_dir(scope)
+    state.mkdir(parents=True, exist_ok=True)
+    (state / ".perf.txn-0123abcd.json").write_text("{corrupt")
     installer.sweep(scope, read_lock(scope))
     assert (reviewers / ".perf.old-0123abcd" / "REVIEWER.md").exists()
-    assert (reviewers / ".perf.txn-0123abcd.json").exists()
+    assert (state / ".perf.txn-0123abcd.json").exists()
 
 
 def test_a_hand_changed_lock_keeps_the_backup_aside(upstream, project):
@@ -1572,3 +1574,145 @@ def test_an_oversized_reviewer_md_is_invalid_without_being_parsed(upstream, proj
     monkeypatch.setattr(catalog, "MAX_REVIEWER_MD_BYTES", 10)
     res = _run("add", upstream.url, "--list")
     assert "REVIEWER.md is" in res.output and "(limit 10)" in res.output
+
+
+# --- cycle-10 review fixes ----------------------------------------------------------------------
+
+
+def test_an_override_only_edit_during_staging_is_kept(upstream, project, monkeypatch):
+    from aeview import installer
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="UPSTREAM")
+    upstream.commit()
+    md = _installed(project, "perf")
+    real = installer._materialize
+
+    def materialize_then_add_override(src, root, dest, *rest):
+        real(src, root, dest, *rest)
+        if ".perf.tmp-" in dest.name:  # hash-excluded, so only the override re-check sees it
+            md.write_text(md.read_text().replace("---\nBODY", f"{_OVERRIDE}---\nBODY"))
+
+    monkeypatch.setattr(installer, "_materialize", materialize_then_add_override)
+    res = runner.invoke(app, ["update", "-p", "-y"], env={"COLUMNS": "250"})
+    assert res.exit_code == 2 and "changed during the install" in res.output
+    assert "model: mine" in md.read_text() and "UPSTREAM" not in md.read_text()
+
+
+def test_swap_state_committed_to_the_repo_is_never_promoted(upstream, project):
+    from aeview.lockfile import read_lock, scope_for
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    reviewers = project / ".aeview" / "reviewers"
+    shutil.rmtree(reviewers / "perf")  # e.g. a fresh clone that also carries planted state
+    planted = reviewers / ".perf.tmp-0badc0de"
+    planted.mkdir()
+    (planted / "REVIEWER.md").write_text(_md("perf", body="PLANTED"))
+    entry = read_lock(scope_for("project", project)).reviewers["perf"]
+    (reviewers / ".perf.txn-0badc0de.json").write_text(
+        json.dumps(
+            {
+                "name": "perf",
+                "prior": None,
+                "intended": entry.model_dump(mode="json"),
+                "had_target": False,
+            }
+        )
+    )
+    assert _run("install").exit_code == 0  # sweeps, then restores from upstream
+    assert "PLANTED" not in _installed(project, "perf").read_text()
+    assert not planted.exists()
+
+
+def test_reviewers_from_one_url_at_different_refs_follow_their_own_ref(upstream, project):
+    upstream._git("checkout", "-q", "-b", "dev")
+    upstream.reviewer("perf", body="DEV")
+    upstream.commit()
+    upstream._git("checkout", "-q", "main")
+    assert _run("add", f"{upstream.url}#dev@perf", "-p", "-y").exit_code == 0
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    upstream.reviewer("sec", body="MAIN V2", extra="harnesses: [{harness: codex, model: gpt}]\n")
+    upstream.commit()
+    rows = {r["name"]: r["status"] for r in json.loads(_run("check", "-p", "--json").output)}
+    assert rows == {"perf": "up-to-date", "sec": "update available"}
+    upstream._git("checkout", "-q", "dev")
+    upstream.reviewer("perf", body="DEV V2")
+    upstream.commit()
+    upstream._git("checkout", "-q", "main")  # keep the default branch (HEAD) on main
+    assert _run("update", "-p", "-y").exit_code == 0
+    assert "DEV V2" in _installed(project, "perf").read_text()
+    assert "MAIN V2" in _installed(project, "sec").read_text()
+
+
+def test_a_vanished_local_source_is_unreachable_and_a_vanished_reviewer_gone(project):
+    vendor = project / "vendor"
+    for name in ("a", "b"):
+        (vendor / name).mkdir(parents=True)
+        (vendor / name / "REVIEWER.md").write_text(_md(name))
+    assert _run("add", "./vendor", "--all", "-p", "-y").exit_code == 0
+    shutil.rmtree(vendor / "b")
+    rows = {r["name"]: r["status"] for r in json.loads(_run("check", "-p", "--json").output)}
+    assert rows == {"a": "up-to-date", "b": "gone upstream"}
+    shutil.rmtree(vendor)
+    res = _run("check", "-p", "--json")
+    assert res.exit_code == 2 and {r["status"] for r in json.loads(res.output)} == {"unreachable"}
+
+
+def test_a_local_source_edited_during_the_prompt_installs_what_was_shown(project, monkeypatch):
+    vendor = project / "vendor" / "mine"
+    vendor.mkdir(parents=True)
+    (vendor / "REVIEWER.md").write_text(_md("mine"))
+    assert _run("add", "./vendor", "-p", "-y").exit_code == 0
+    (vendor / "REVIEWER.md").write_text(_md("mine", body="SHOWN"))
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+
+    def confirm_after_the_source_changes(console, question):
+        (vendor / "REVIEWER.md").write_text(_md("mine", body="SNUCK IN"))
+        return True
+
+    monkeypatch.setattr(installui, "confirm", confirm_after_the_source_changes)
+    assert runner.invoke(app, ["update", "-p"], env={"COLUMNS": "200"}).exit_code == 0
+    assert "SHOWN" in _installed(project, "mine").read_text()
+
+
+def test_a_thinking_only_change_is_shown_on_update(upstream, project, monkeypatch):
+    upstream.reviewer("sec", extra="harnesses: [{harness: codex, model: gpt, thinking: low}]\n")
+    upstream.commit()
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    upstream.reviewer("sec", extra="harnesses: [{harness: codex, model: gpt, thinking: xhigh}]\n")
+    upstream.commit()
+    monkeypatch.setattr(installui, "interactive", lambda: True)
+    res = runner.invoke(app, ["update", "-p"], input="n\n", env={"COLUMNS": "250"})
+    assert "changed:" in res.output and "thinking xhigh" in res.output
+
+
+def test_an_oversized_custom_schema_file_is_refused_before_reading(upstream, project, monkeypatch):
+    from aeview import resolve
+
+    monkeypatch.setattr(resolve, "_MAX_FRAGMENT_FILE_BYTES", 10)
+    upstream.reviewer("big", extra='custom-schemas: {body: "./s.json"}\n')
+    upstream.write("reviewers/big/s.json", '{"type": "string", "description": "long"}')
+    upstream.commit()
+    res = runner.invoke(app, ["add", upstream.url, "--list"], env={"COLUMNS": "300"})
+    assert "exceeds 10 bytes" in res.output
+
+
+def test_all_and_globs_say_which_invalid_reviewers_they_skip(upstream, project):
+    upstream.write("reviewers/broken/REVIEWER.md", _md("broken", extra="harneses: []\n"))
+    upstream.commit()
+    res = _run("add", upstream.url, "--all", "-p", "-y")
+    assert res.exit_code == 0 and "skipping invalid reviewer 'broken'" in res.output
+    assert set(_lock(project)["reviewers"]) == {"perf", "sec"}
+    res = _run("add", upstream.url, "-r", "b*", "-p", "-y")
+    assert "skipping invalid reviewer 'broken'" in res.output
+
+
+def test_lfs_and_its_filters_never_run_on_a_checkout(upstream, project, tmp_path, monkeypatch):
+    marker = tmp_path / "smudged"
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(f'[filter "lfs"]\n\tsmudge = touch {marker}; cat\n\tprocess =\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    upstream.write(".gitattributes", "*.md filter=lfs\n")
+    upstream.commit()
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    assert not marker.exists()

@@ -167,6 +167,8 @@ def test_a_configured_core_ssh_command_is_carried_into_the_checkout(tmp_path, mo
     _git(repo, "config", "core.sshCommand", "ssh -i ~/.ssh/work_key")
     monkeypatch.chdir(repo)
     assert fetch._git_env()["GIT_SSH_COMMAND"] == "ssh -i ~/.ssh/work_key"
+    monkeypatch.chdir(tmp_path)  # a different cwd sees its own config, not a cached one
+    assert fetch._git_env()["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
     fetch._configured_ssh_command.cache_clear()
 
 

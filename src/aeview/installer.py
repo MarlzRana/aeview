@@ -10,6 +10,7 @@ the user's own (untracked), which aeview then never touches.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -82,7 +83,8 @@ _TXN_RECORD = re.compile(r"\.(?P<name>[A-Za-z0-9_-]+)\.txn-(?P<id>[0-9a-f]{8})\.
 
 @dataclass(slots=True, frozen=True)
 class _Txn:
-    """One reviewer-dir swap's paths: the staged copy, the replaced dir set aside, the record."""
+    """One reviewer-dir swap's paths: the staged copy and the replaced dir beside the target (an
+    atomic rename needs the same filesystem), and the record — kept out of the reviewers dir."""
 
     scope: Scope
     name: str
@@ -105,7 +107,15 @@ class _Txn:
 
     @property
     def record(self) -> Path:
-        return self._path("txn", ".json")
+        return _txn_state_dir(self.scope) / f".{self.name}.txn-{self.id}.json"
+
+
+def _txn_state_dir(scope: Scope) -> Path:
+    """Where `scope`'s swap records live: `~/.aeview/txn/<scope key>/`. Never inside the
+    reviewers dir — that's often committed, and a record (plus a staged dir) pulled from a repo
+    must never be able to make `sweep` promote someone else's content into place."""
+    key = hashlib.sha256(str(scope.reviewers_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".aeview" / "txn" / key
 
 
 def _new_txn(scope: Scope, name: str) -> _Txn:
@@ -182,6 +192,7 @@ def _swap(
     whatever the replaced dir held (edits, an unmanaged reviewer, nothing)."""
     had_target = txn.target.exists()
     record = ReviewerTxn(name=txn.name, prior=prior, intended=intended, had_target=had_target)
+    txn.record.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(txn.record, record.model_dump_json())
     if had_target:
         os.replace(txn.target, txn.old)
@@ -214,10 +225,13 @@ def sweep(scope: Scope, lock: ReviewerLock) -> None:
     if not scope.reviewers_dir.is_dir():
         return
     keep: set[str] = set()
-    for child in sorted(scope.reviewers_dir.iterdir()):
-        m = _TXN_RECORD.fullmatch(child.name)
+    state = _txn_state_dir(scope)
+    for record in sorted(state.iterdir()) if state.is_dir() else []:
+        m = _TXN_RECORD.fullmatch(record.name)
         if m is not None and not _settle(_Txn(scope, m["name"], m["id"]), lock):
             keep.add(m["id"])  # unreadable record: touch none of that swap's dirs
+    # A staging/backup dir no record of ours claims is garbage — including one that arrived
+    # through version control, which must never be promoted.
     for child in sorted(scope.reviewers_dir.iterdir()):
         m = _TXN_DIR.fullmatch(child.name)
         if m is not None and m["id"] not in keep:
@@ -528,7 +542,7 @@ def inspected(scope: Scope, lock: ReviewerLock, names: list[str]) -> Iterator[li
     with ExitStack() as stack:
         for (source_type, url, ref), group in groups.items():
             if source_type == "local":
-                _assess(group, local_path_from_lock(url, scope), None)
+                _assess_local(group, local_path_from_lock(url, scope), stack)
                 continue
             try:
                 remote = resolve_remote(url, ref)
@@ -551,6 +565,30 @@ def _reviewer_src(root: Path, relpath: str) -> Path | None:
     if not (src / REVIEWER_FILE).is_file() or not src.resolve().is_relative_to(root.resolve()):
         return None
     return src
+
+
+def _assess_local(group: list[EntryStatus], root: Path, stack: ExitStack) -> None:
+    """Assess a local source from a snapshot taken now: the live dir can change while the
+    confirm prompt is open, and what's installed must be exactly what was inspected and shown."""
+    if not root.is_dir():
+        for st in group:
+            st.upstream = "unreachable"
+            st.upstream_error = f"local source {root} is not a directory"
+        return
+    snapshot = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="aeview-local-")))
+    for st in group:
+        src = _reviewer_src(root, st.entry.path)
+        if src is None:
+            continue  # _assess reports it gone
+        try:
+            for rel, path in reviewer_files(src, root, max_files=MAX_REVIEWER_FILES):
+                dest = snapshot / st.entry.path / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, dest)
+                shutil.copymode(path, dest)
+        except INSTALL_ERRORS as exc:
+            st.upstream, st.upstream_error = "invalid", str(exc)
+    _assess([st for st in group if st.upstream != "invalid"], snapshot, None)
 
 
 def _assess(group: list[EntryStatus], root: Path, commit: str | None) -> None:

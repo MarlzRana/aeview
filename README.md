@@ -350,10 +350,11 @@ directory is missing. To keep your edits for good, delete the reviewer's entry f
 `reviewers-lock.json` — it becomes your own, and aeview leaves it alone.
 
 Every replacement is crash-safe: before a reviewer's directory is swapped, aeview writes a small
-transaction record beside it (`.<name>.txn-<id>.json`, with the lock entry before and after). If a
-command is interrupted, the next `add`/`update`/`install`/`remove` checks that record against the
-lock as written and either finishes the swap or puts the previous directory back — local edits
-and hand-written reviewers included.
+transaction record (the lock entry before and after) under `~/.aeview/txn/` — never inside the
+reviewers directory you may commit. If a command is interrupted, the next
+`add`/`update`/`install`/`remove` checks that record against the lock as written and either
+finishes the swap or puts the previous directory back — local edits and hand-written reviewers
+included.
 
 `aeview install` restores every reviewer in `./.aeview/reviewers-lock.json` (or the global lock with
 `-g`) at its **locked commit** and verifies it against the locked hash — for a fresh clone or CI. It

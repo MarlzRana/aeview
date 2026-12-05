@@ -136,9 +136,14 @@ def _invalid() -> Text:
 
 
 def _harness_list(harnesses: list[HarnessInstance] | None) -> str:
+    """Every field a harness instance runs with (thinking included), so an upstream change to any
+    of them shows up as a change on the confirm screens."""
     if not harnesses:
         return "(fallbackReviewerHarnesses)"
-    return ", ".join(f"{h.harness}:{h.model}" for h in harnesses)
+    return ", ".join(
+        f"{h.harness}:{h.model}" + (f" (thinking {h.thinking})" if h.thinking else "")
+        for h in harnesses
+    )
 
 
 def _harness_cell(item: AddItem, scope: Scope, front: ReviewerFrontMatter) -> Text:
