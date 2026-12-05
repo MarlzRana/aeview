@@ -155,6 +155,30 @@ def test_refuses_a_plain_dir_at_the_worktree_path(aeview_home, pr_repo):
         prepare_pr_worktree(pr_repo, "7")
 
 
+def test_never_force_checks_out_the_users_checkout(aeview_home, pr_repo):
+    # A symlink to the user's checkout shares its git dir; checkout --force there would wipe edits.
+    (pr_repo / "app.py").write_text("unsaved work\n")
+    worktrees_dir().mkdir(parents=True)
+    (worktrees_dir() / "repo-pr-7").symlink_to(pr_repo)
+    with pytest.raises(ScopeError, match="isn't a worktree of"):
+        prepare_pr_worktree(pr_repo, "7")
+    assert (pr_repo / "app.py").read_text() == "unsaved work\n"
+
+
+def test_never_force_checks_out_a_repo_containing_the_worktrees_dir(aeview_home, tmp_path):
+    # E.g. a dotfiles repo at ~: the worktree path is a plain folder inside the same repo.
+    home = aeview_home.parent
+    git(home, "init", "-q", "-b", "main")
+    commit(home, "dotfile", "keep\n", "init")
+    git(home, "remote", "add", "origin", str(home))
+    git(home, "update-ref", "refs/pull/7/head", "HEAD")
+    (home / "dotfile").write_text("unsaved work\n")
+    (worktrees_dir() / "home-pr-7").mkdir(parents=True)
+    with pytest.raises(ScopeError, match="isn't a worktree of"):
+        prepare_pr_worktree(home, "7")
+    assert (home / "dotfile").read_text() == "unsaved work\n"
+
+
 def test_outside_a_repo_errors(aeview_home, tmp_path):
     with pytest.raises(ScopeError, match="inside a git repository"):
         prepare_pr_worktree(tmp_path, "7")
@@ -242,14 +266,15 @@ def test_run_worktree_refuses_when_the_pr_head_moved(
 ):
     # The stub's PR head (deadbeefcafe) differs from the fetched one, as after a push mid-setup:
     # reviewers would read other files than the diff, so stop before any review or post.
-    cap = tmp_path / "review.json"
-    monkeypatch.setenv("AEVIEW_GH_CAPTURE", str(cap))
+    gh_log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(gh_log))
     monkeypatch.chdir(pr_repo)
     args = ["run", "--scope", "pr:7", "--worktree", "--reviewers", "default"]
     result = CliRunner().invoke(app, args + (["--post-comments"] if post else []))
     assert result.exit_code == 2
-    assert "PR #7 moved while aeview was preparing it" in result.stderr
-    assert not cap.exists() and not any(runs_dir().iterdir())
+    assert "PR #7's head on GitHub (deadbeefcafe) isn't the commit fetched" in result.stderr
+    assert not gh_log.exists()  # no `gh api` call: neither progress comment nor review
+    assert not any(runs_dir().iterdir())
 
 
 def test_run_worktree_refuses_an_unconfirmed_pr_head(

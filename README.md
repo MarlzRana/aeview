@@ -168,7 +168,8 @@ reviewer is reviewed by its own version. The walk-up starts from the worktree, s
 own and `~/.aeview` apply. That also means the PR's author controls its review's
 config, so don't rely on `--worktree` for PRs from people you don't trust. Your checkout is
 untouched. Each PR gets one worktree,
-reused by every run and never deleted (remove it with `git worktree remove`), so `aeview resume`
+reused by every run and never deleted (remove it with `git worktree remove`, and its fetched head
+with `git update-ref -d refs/aeview/pr/<n>`), so `aeview resume`
 re-runs from the same directory. A later run of that PR moves the worktree forward, so resuming an
 older run reads the newer files, and two runs of the same PR at once share the one worktree. If the PR is pushed to while aeview is setting up, so the diff
 and the worktree are different commits, the run stops with an error before reviewing; re-run it.

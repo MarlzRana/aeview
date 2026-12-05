@@ -31,7 +31,17 @@ def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
     # A PR-private ref, not FETCH_HEAD: a concurrent fetch from this checkout (another PR's run)
     # would overwrite FETCH_HEAD between our fetch and the read of it.
     ref = f"refs/aeview/pr/{number}"
-    fetch = run_sync(["git", "fetch", "--quiet", "origin", f"+pull/{number}/head:{ref}"], cwd=root)
+    fetch = run_sync(
+        [
+            "git",
+            "fetch",
+            "--quiet",
+            "--no-recurse-submodules",
+            "origin",
+            f"+pull/{number}/head:{ref}",
+        ],
+        cwd=root,
+    )
     if fetch.returncode != 0:
         raise ScopeError(
             f"--worktree couldn't fetch PR #{number}'s head from origin "
@@ -41,7 +51,7 @@ def prepare_pr_worktree(cwd: Path, number: str) -> tuple[Path, str]:
     common = Path(_git(_COMMON_DIR, root).strip()).resolve()
     wt = worktrees_dir() / f"{_repo_name(common)}-pr-{number}"
     if wt.exists():
-        _require_same_repo(wt, root, common)
+        _require_own_worktree(wt, root, common)
         # --force: the worktree is aeview-owned and reviewers are read-only, so any local edit in it
         # is stray and must not block moving it to the new head.
         _git(["checkout", "--quiet", "--force", "--detach", sha], wt)
@@ -59,20 +69,32 @@ def _repo_name(common: Path) -> str:
     return common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
 
 
-def _require_same_repo(wt: Path, root: Path, common: Path) -> None:
-    # The path is keyed on the repo's directory name, so two clones named alike would share it;
-    # refuse rather than review one repo's PR against another repo's files.
-    res = run_sync(["git", *_COMMON_DIR], cwd=wt)
-    if res.returncode != 0 or Path(res.stdout.strip()).resolve() != common:
+def _require_own_worktree(wt: Path, root: Path, common: Path) -> None:
+    # About to `checkout --force` here, so wt must be a linked worktree of this repo rooted exactly
+    # at wt: not a same-named clone of another repo (the path is keyed on the repo's name), not a
+    # symlink to or folder inside the user's checkout, whose edits the checkout would discard.
+    res = run_sync(["git", *_COMMON_DIR, "--git-dir", "--show-toplevel"], cwd=wt)
+    paths = [Path(line).resolve() for line in res.stdout.splitlines()]
+    if (
+        wt.is_symlink()
+        or res.returncode != 0
+        or len(paths) != 3
+        or paths[0] != common
+        or paths[1] == common  # the repo's main checkout, not a linked worktree
+        or paths[2] != wt.resolve()
+    ):
         raise ScopeError(
             f"{wt} exists but isn't a worktree of {root}; remove it and re-run with --worktree"
         )
 
 
 def _git(args: Sequence[str], cwd: Path) -> str:
-    # Hooks off: a relative core.hooksPath resolves inside the worktree, i.e. the PR's own files, so
-    # checking the PR out would otherwise run a post-checkout hook the PR author wrote, unsandboxed.
-    res = run_sync(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd)
+    # Checking out the PR must not act on its contents outside the sandbox. Hooks off: a relative
+    # core.hooksPath resolves inside the worktree, so a post-checkout hook the PR author wrote would
+    # run. No submodule recursion: it would clone whatever URLs the PR's .gitmodules names.
+    res = run_sync(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", *args], cwd=cwd
+    )
     if res.returncode != 0:
         raise ScopeError(res.stderr.strip() or f"git {' '.join(args)} failed")
     return res.stdout

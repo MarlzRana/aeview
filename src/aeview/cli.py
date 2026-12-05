@@ -379,8 +379,9 @@ def _require_worktree_head(number: str, worktree_sha: str, diff_sha: str | None)
         )
     if diff_sha != worktree_sha:
         raise ScopeError(
-            f"PR #{number} moved while aeview was preparing it (worktree at {worktree_sha[:12]}, "
-            f"diff at {diff_sha[:12]}); re-run to review the latest head"
+            f"PR #{number}'s head on GitHub ({diff_sha[:12]}) isn't the commit fetched from origin "
+            f"({worktree_sha[:12]}). Either it was just pushed to (re-run), or origin isn't the "
+            "repo gh reviews the PR on, e.g. origin is your fork (drop --worktree)"
         )
 
 
