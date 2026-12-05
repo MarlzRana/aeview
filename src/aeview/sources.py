@@ -114,7 +114,7 @@ def _parse_https(base: str, ref: str | None, selector: str | None) -> ParsedSour
     _reject_credentials(base)
     parts = urlsplit(base)
     segments = [s for s in parts.path.split("/") if s]
-    if "-" in segments:  # GitLab-style /group/.../repo/-/tree/<ref>[/subpath]
+    if "-" in segments and parts.netloc.lower() != _GITHUB_HOST:  # GitLab /…/repo/-/tree/<ref>
         dash = segments.index("-")
         if segments[dash + 1 : dash + 2] != ["tree"] or len(segments) < dash + 3:
             raise SourceError(f"'{base}': only /-/tree/<ref>/<path> URLs are supported")

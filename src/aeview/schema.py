@@ -389,18 +389,18 @@ class ReviewerLockEntry(BaseModel):
 
     @model_validator(mode="after")
     def _source_consistent(self) -> ReviewerLockEntry:
-        if (self.commit is None) != (self.source_type == "local"):
-            raise ValueError("a git source needs a `commit`; a local source has none")
-        if self.source_type != "local" and not self.url.startswith(GIT_URL_PREFIXES):
+        if self.source_type == "local":
+            if self.commit is not None:
+                raise ValueError("a local source has no `commit`")
+            # A relative local url is scope-root-relative; `..` would reach the rest of the
+            # machine (an absolute path stays the explicit out-of-scope form).
+            if not self.url.startswith("/") and _unsafe_relpath(self.url):
+                raise ValueError(f"unsafe local url {self.url!r}")
+            return self
+        if self.commit is None:
+            raise ValueError("a git source needs a `commit`")
+        if not self.url.startswith(GIT_URL_PREFIXES):
             raise ValueError(f"unsupported url {self.url!r}")
-        # A relative local url is scope-root-relative; `..` would reach the rest of the machine
-        # (an absolute path stays the explicit out-of-scope form).
-        if (
-            self.source_type == "local"
-            and not self.url.startswith("/")
-            and (_unsafe_relpath(self.url))
-        ):
-            raise ValueError(f"unsafe local url {self.url!r}")
         return self
 
 

@@ -48,15 +48,22 @@ def _lf(text: str) -> str:
     return text.replace("\r\n", "\n")
 
 
+def _mapping_node(front: str) -> yaml.MappingNode | None:
+    """The frontmatter's top-level mapping node, or None when it isn't one (or doesn't parse —
+    malformed frontmatter is parse_reviewer's error to report, not the hash's)."""
+    try:
+        node = yaml.compose(front, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return None
+    return node if isinstance(node, yaml.MappingNode) else None
+
+
 def _key_spans(front: str, key_name: str) -> list[tuple[int, int]]:
     """Line ranges [start, end) of every top-level `key_name` entry: from its key line to the last
     content line of its value. Trailing blank/comment lines stay outside the span — they sit above
     the next key and belong to it, so an override inserted mid-file strips cleanly."""
-    try:
-        node = yaml.compose(front, Loader=yaml.SafeLoader)
-    except yaml.YAMLError:
-        return []  # malformed frontmatter is parse_reviewer's error to report, not the hash's
-    if not isinstance(node, yaml.MappingNode):
+    node = _mapping_node(front)
+    if node is None:
         return []
     if node.flow_style:
         raise FrontmatterLayoutError(
@@ -80,13 +87,8 @@ def _key_spans(front: str, key_name: str) -> list[tuple[int, int]]:
 
 def _top_indent(front: str) -> str:
     """The indentation of the frontmatter's top-level keys ("" for the usual column-0 mapping)."""
-    try:
-        node = yaml.compose(front, Loader=yaml.SafeLoader)
-    except yaml.YAMLError:
-        return ""
-    if not isinstance(node, yaml.MappingNode) or not node.value:
-        return ""
-    return " " * node.value[0][0].start_mark.column
+    node = _mapping_node(front)
+    return " " * node.value[0][0].start_mark.column if node and node.value else ""
 
 
 def _reindent(block: str, indent: str) -> str:
@@ -224,7 +226,7 @@ def reviewer_files(
         visits += 1
         if max_dirs is not None and visits > max_dirs:
             raise ReviewerFilesError(
-                f"{reviewer_dir.name} spans more than {max_dirs} directories (limit {max_dirs})"
+                f"{reviewer_dir.name} spans too many directories (limit {max_dirs})"
             )
         try:
             entries = sorted(os.scandir(directory), key=lambda e: e.name)

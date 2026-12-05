@@ -1287,3 +1287,76 @@ def test_from_home_check_and_doctor_see_one_scope(upstream, aeview_home, monkeyp
     assert [(r["scope"], r["name"]) for r in rows] == [("global", "perf")]
     names = [c.name for c in run_doctor(aeview_home.parent, Settings()).checks]
     assert names.count("lock:global") == 1 and "lock:project" not in names
+
+
+# --- cycle-8 review fixes -----------------------------------------------------------------------
+
+
+def test_untrusted_checkouts_never_run_template_hooks(upstream, project, tmp_path, monkeypatch):
+    marker = tmp_path / "hook-ran"
+    hooks = tmp_path / "tpl" / "hooks"
+    hooks.mkdir(parents=True)
+    hook = hooks / "post-checkout"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(0o755)
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(tmp_path / "tpl"))
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    assert not marker.exists()
+
+
+def test_force_switches_a_reviewer_to_another_source(upstream, project, tmp_path):
+    assert _run("add", f"{upstream.url}@sec", "-p", "-y").exit_code == 0
+    other = Upstream(tmp_path / "other")
+    other.reviewer("sec", body="FROM OTHER")
+    other.commit()
+    assert _run("add", f"{other.url}@sec", "-p", "-y", "--force").exit_code == 0
+    entry = _lock(project)["reviewers"]["sec"]
+    assert (entry["url"], entry["source"]) == (other.url, other.url)
+    assert "FROM OTHER" in _installed(project, "sec").read_text()
+
+
+def test_unfetchable_pinned_commit_fails_cleanly(upstream, project):
+    res = _run("add", f"{upstream.url}#{'a' * 40}@perf", "-p", "-y")
+    assert res.exit_code == 2 and "cannot fetch commit" in res.output
+    assert not (project / ".aeview").exists()
+
+
+def test_remove_drops_an_entry_whose_dir_is_already_gone(upstream, project):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    shutil.rmtree(_installed(project, "perf").parent)
+    assert _run("remove", "perf", "-p", "-y").exit_code == 0
+    assert _lock(project)["reviewers"] == {}
+
+
+def test_selecting_an_invalid_reviewer_by_name_fails_preflight(upstream, project):
+    upstream.write("reviewers/broken/REVIEWER.md", _md("broken", extra="harneses: []\n"))
+    upstream.commit()
+    res = _run("add", f"{upstream.url}@broken", "-p", "-y")
+    assert res.exit_code == 2 and "reviewer 'broken' is invalid" in res.output
+    assert not (project / ".aeview").exists()
+
+
+def test_doctor_hint_names_the_global_restore(upstream, project, aeview_home):
+    from aeview.doctor import run_doctor
+
+    assert _run("add", f"{upstream.url}@perf", "-g", "-y").exit_code == 0
+    shutil.rmtree(aeview_home / "reviewers" / "perf")
+    check = {c.name: c for c in run_doctor(project, Settings()).checks}["lock:global"]
+    assert "`aeview install -g`" in check.detail
+
+
+def test_update_named_reviewers_without_a_lock_is_an_error(project):
+    res = _run("update", "typo", "-p", "-y")
+    assert res.exit_code == 2 and "not installed by aeview here: typo" in res.output
+    assert _run("update", "-p", "-y").exit_code == 0  # bare update: nothing to do
+
+
+def test_update_leaves_a_pinned_reviewer_alone(upstream, project):
+    pinned = upstream.commit("pin")
+    assert _run("add", f"{upstream.url}#{pinned}@perf", "-p", "-y").exit_code == 0
+    before = _installed(project, "perf").read_text()
+    upstream.reviewer("perf", body="LATER")
+    upstream.commit()
+    assert _run("update", "-p", "-y").exit_code == 0
+    assert _installed(project, "perf").read_text() == before
+    assert _lock(project)["reviewers"]["perf"]["commit"] == pinned

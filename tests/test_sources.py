@@ -32,6 +32,14 @@ _GH = "https://github.com/o/r.git"
         ),
         ("https://github.com/o/r/tree/main", ParsedSource("github", _GH, "o/r", ref="main")),
         (
+            "https://github.com/o/r/tree/main/foo/-/bar",  # a `-` dir isn't GitLab's delimiter
+            ParsedSource("github", _GH, "o/r", ref="main", subpath="foo/-/bar"),
+        ),
+        (
+            "https://gitlab.com/g/r/-/tree/dev",
+            ParsedSource("git", "https://gitlab.com/g/r.git", "gitlab.com/g/r", "dev"),
+        ),
+        (
             "https://github.com/o/r/tree/main/a%20b@x",
             ParsedSource("github", _GH, "o/r", ref="main", subpath="a b", selector="x"),
         ),

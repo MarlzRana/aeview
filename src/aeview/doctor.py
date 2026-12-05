@@ -89,7 +89,8 @@ def _check_locks(cwd: Path) -> list[Check]:
             if (state := local_state(scope, n, entry)) != "ok"
         ]
         if bad:
-            hint = "run `aeview install` to restore, or --force to overwrite edits"
+            cmd = "aeview install" + (" -g" if scope.kind == "global" else "")
+            hint = f"run `{cmd}` to restore, or --force to overwrite edits"
             checks.append(Check(name, "warn", f"{', '.join(bad)}; {hint}"))
         else:
             checks.append(Check(name, "ok", f"{len(lock.reviewers)} installed reviewer(s)"))

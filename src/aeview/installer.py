@@ -188,6 +188,7 @@ def _install_from(
     *,
     entry: ReviewerLockEntry | None,
     force: bool,
+    expect_hash: str | None = None,
 ) -> str:
     """Stage, validate, swap in, and hash one reviewer; keeps the existing dir's
     `override-harnesses:`. The staged copy must load exactly as `aeview run` would load it, so a
@@ -213,6 +214,10 @@ def _install_from(
         _materialize(src, root, staged, name, source_name, override)
         load_reviewer(staged, name, settings)
         digest = hash_reviewer_dir(staged)
+        # Restore checks the *staged* copy, not an earlier read: a local source can change between
+        # a pre-check and this copy.
+        if expect_hash is not None and digest != expect_hash:
+            raise InstallError("source content doesn't match the lock hash (run `aeview update`)")
         _swap_in(scope, name, staged)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
@@ -298,9 +303,8 @@ def plan_add(
         entry = lock.reviewers.get(name)
         item = AddItem(candidate, name, replaces=exists)
         if force:
-            items.append(item)
-            continue
-        if entry is not None and not _same_source(entry, tree, scope, candidate.relpath):
+            pass  # --force overrides every conflict below
+        elif entry is not None and not _same_source(entry, tree, scope, candidate.relpath):
             # Checked even when the dir is missing (a fresh clone before `aeview install`): the
             # lock entry is what records the source, and a teammate committed it.
             ref = f"#{entry.ref}" if entry.ref else ""
@@ -585,11 +589,17 @@ def _restore_one(
         missing = f"{entry.path} is not in the source at the locked commit"
         return RestoreResult(name, "failed", missing)
     try:
-        if _upstream_hash(src, root, name, source_name) != entry.hash:
-            return RestoreResult(
-                name, "failed", "source content doesn't match the lock hash (run `aeview update`)"
-            )
-        _install_from(scope, src, root, name, source_name, settings, entry=entry, force=force)
+        _install_from(
+            scope,
+            src,
+            root,
+            name,
+            source_name,
+            settings,
+            entry=entry,
+            force=force,
+            expect_hash=entry.hash,
+        )
     except INSTALL_ERRORS as exc:
         return RestoreResult(name, "failed", str(exc))
     return RestoreResult(name, "restored")

@@ -21,7 +21,14 @@ from rich.text import Text
 from .catalog import Candidate, Catalog
 from .config import HarnessInstance
 from .contenthash import ReviewerFilesError, reviewer_files
-from .installer import MAX_REVIEWER_FILES, AddItem, EntryStatus, SourceTree, update_action
+from .installer import (
+    MAX_REVIEWER_FILES,
+    AddItem,
+    EntryStatus,
+    SourceTree,
+    UpdateAction,
+    update_action,
+)
 from .lockfile import Scope, ScopeKind
 from .resolve import REVIEWER_FILE, ResolveError, ReviewerFrontMatter, parse_reviewer
 
@@ -211,7 +218,7 @@ def _changed(old: Text, new: Text) -> Text:
     return Text.assemble(("changed: ", "bold yellow"), old, " -> ", new)
 
 
-_ACTION_LABEL = {
+_ACTION_LABEL: dict[UpdateAction, Text] = {
     "update": Text("update"),
     "restore": Text("restore (missing)"),
     "reset": Text("reset (discards local edits)", style="red"),

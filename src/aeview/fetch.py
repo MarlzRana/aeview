@@ -56,6 +56,12 @@ _GIT = (
     "filter.lfs.required=false",
     "-c",
     "advice.detachedHead=false",
+    # The checkout is untrusted content: run none of the user's hooks (template-installed
+    # `post-checkout` etc.) or fsmonitor against it.
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
 )
 _GITHUB_HTTPS = re.compile(r"https://github\.com/([^/]+)/([^/]+)\.git")
 
@@ -146,7 +152,7 @@ def checkout(url: str, commit: str) -> Iterator[Path]:
     `resolve_remote` didn't verify, the SSH fallback is tried here too."""
     with tempfile.TemporaryDirectory(prefix="aeview-src-", ignore_cleanup_errors=True) as name:
         tmp = Path(name)
-        _git(["init", "-q", str(tmp)])
+        _git(["init", "-q", "--template=", str(tmp)])
         errors: list[str] = []
         for candidate in candidate_urls(url):
             try:

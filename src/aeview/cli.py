@@ -1560,6 +1560,8 @@ def update(
     scope = _mutation_scope(project, global_, Path.cwd(), "update")
     settings = load_settings()
     if not scope.lock_path.exists():
+        if names:
+            _fail(f"not installed by aeview here: {', '.join(names)}")
         typer.echo(f"no installed reviewers in {scope.label}")
         return
     with _mutating(scope) as lock:
