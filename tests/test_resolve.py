@@ -194,6 +194,33 @@ def test_blank_harnesses_block_raises(tmp_path):
         resolve_reviewer("python", tmp_path, _settings())
 
 
+def test_override_harnesses_win_over_harnesses(tmp_path):
+    _write_reviewer_md(
+        tmp_path,
+        "python",
+        "name: python\nharnesses: [{harness: codex, model: up}]\n"
+        "override-harnesses: [{harness: claude-code, model: mine}]",
+    )
+    r = resolve_reviewer("python", tmp_path, _settings())
+    assert [(h.instance.harness, h.instance.model) for h in r.harnesses] == [
+        ("claude-code", "mine")
+    ]
+
+
+def test_override_harnesses_win_over_fallback(tmp_path):
+    _write_reviewer_md(
+        tmp_path, "python", "name: python\noverride-harnesses: [{harness: codex, model: mine}]"
+    )
+    r = resolve_reviewer("python", tmp_path, _settings())
+    assert [h.instance.model for h in r.harnesses] == ["mine"]
+
+
+def test_empty_override_harnesses_raises(tmp_path):
+    _write_reviewer_md(tmp_path, "python", "name: python\noverride-harnesses: []")
+    with pytest.raises(ResolveError, match="override-harnesses:` is present but empty"):
+        resolve_reviewer("python", tmp_path, _settings())
+
+
 def test_omitted_harnesses_with_empty_fallback_raises(tmp_path):
     # No frontmatter harnesses AND no global fallback -> a clear error, never an empty roster.
     make_reviewer(tmp_path, "python")  # no harnesses: block

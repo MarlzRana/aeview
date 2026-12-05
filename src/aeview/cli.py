@@ -1137,6 +1137,7 @@ def _reviewer_detail(reviewer: Reviewer) -> dict:
         "name": reviewer.name,
         "source": _display_path(reviewer.source),
         "description": reviewer.description,
+        "harness_source": reviewer.harness_source,
         "harnesses": [
             {
                 "id": ref.id,
@@ -1154,7 +1155,7 @@ def _render_reviewer_detail(detail: dict) -> str:
         f"reviewer: {detail['name']}",
         f"source: {detail['source']}",
         f"description: {detail['description']}",
-        "harnesses:",
+        f"harnesses (from {detail['harness_source']}):",
     ]
     for h in detail["harnesses"]:
         thinking = f" thinking={h['thinking']}" if h["thinking"] else ""

@@ -30,7 +30,12 @@ def _self_collect_bundle():
 
 def _reviewer(*, source: Path = Path(".")) -> Reviewer:
     return Reviewer(
-        name="default", description="d", body="REVIEW BODY", source=source, harnesses=[]
+        name="default",
+        description="d",
+        body="REVIEW BODY",
+        source=source,
+        harnesses=[],
+        harness_source="harnesses",
     )
 
 

@@ -17,6 +17,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from jsonschema.exceptions import SchemaError
@@ -44,6 +45,9 @@ _MAX_FRAGMENT_DEPTH = 12
 _MAX_FRAGMENT_BYTES = 10_000
 
 
+HarnessSource = Literal["override-harnesses", "harnesses", "fallback"]
+
+
 class ResolveError(Exception):
     """Raised when a reviewer cannot be resolved or its config is invalid."""
 
@@ -67,6 +71,12 @@ class ReviewerFrontMatter(BaseModel):
     name: str = Field(min_length=1)
     description: str = ""
     harnesses: list[HarnessInstance] | None = None
+    # The installer's own harness choice. Wins over `harnesses:`, is excluded from an installed
+    # reviewer's integrity hash, and is stripped from an upstream source on install — so a
+    # publisher owns `harnesses:` and the person running the reviewer owns this. Kebab-case alias.
+    override_harnesses: list[HarnessInstance] | None = Field(
+        default=None, alias="override-harnesses"
+    )
     # Globs that opt this reviewer into auto mode: a bare `aeview run` activates it when a changed
     # file matches (consumed by activate.select_auto_reviewers). Validated here; kebab-case alias.
     auto_activate_paths: list[str] | None = Field(default=None, alias="auto-activate-paths")
@@ -80,12 +90,15 @@ class ReviewerFrontMatter(BaseModel):
     def _harnesses_present_means_nonempty(self) -> ReviewerFrontMatter:
         # One boundary check for the whole "harnesses present ⇒ non-empty" rule: a given key
         # (null or []) is almost always a mistake, so reject it; only an *omitted* key (absent
-        # from model_fields_set) selects the global fallback downstream.
-        if "harnesses" in self.model_fields_set and not self.harnesses:
-            raise ValueError(
-                "`harnesses:` is present but empty; list at least one harness "
-                "or remove the key to use the global fallback"
-            )
+        # from model_fields_set) falls through to the next source downstream.
+        for field_name, key in (
+            ("harnesses", "harnesses"),
+            ("override_harnesses", "override-harnesses"),
+        ):
+            if field_name in self.model_fields_set and not getattr(self, field_name):
+                raise ValueError(
+                    f"`{key}:` is present but empty; list at least one harness or remove the key"
+                )
         return self
 
     @model_validator(mode="after")
@@ -116,6 +129,7 @@ class Reviewer:
     body: str
     source: Path  # the reviewer directory the prompt was loaded from
     harnesses: list[HarnessRef]
+    harness_source: HarnessSource  # which key supplied `harnesses` (shown by `aeview reviewers`)
     # Resolved per-slot finding-schema overrides: slot -> JSON Schema fragment, or slot -> None to
     # drop it. Empty when the reviewer declares no `custom-schemas` (the built-in finding shape).
     custom_schemas: dict[str, dict | None] = field(default_factory=dict)
@@ -267,12 +281,22 @@ def _load_reviewer(reviewer_dir: Path, dir_name: str, settings: Settings) -> Rev
         raise ResolveError(
             f"'{front.name}' is a reserved reviewer name (it's a --reviewers keyword)"
         )
+    harness_source: HarnessSource = (
+        "override-harnesses"
+        if front.override_harnesses
+        else "harnesses"
+        if front.harnesses
+        else "fallback"
+    )
     return Reviewer(
         name=front.name,
         description=front.description,
         body=body,
         source=reviewer_dir,
-        harnesses=_resolve_harnesses(front.harnesses, reviewer_dir, settings),
+        harnesses=_resolve_harnesses(
+            front.override_harnesses or front.harnesses, reviewer_dir, settings
+        ),
+        harness_source=harness_source,
         custom_schemas=_resolve_custom_schemas(front.custom_schemas, reviewer_dir),
     )
 
@@ -383,12 +407,12 @@ def _sanitize_fragment(fragment: dict, slot: str) -> None:
 def _resolve_harnesses(
     harnesses: list[HarnessInstance] | None, reviewer_dir: Path, settings: Settings
 ) -> list[HarnessRef]:
-    # An omitted `harnesses:` key selects the global fallback; a present one is the reviewer's
-    # own choice (the frontmatter model already rejected a present-but-empty block).
+    # `override-harnesses:` > `harnesses:` > the global fallback. A present key is a deliberate
+    # choice (the frontmatter model already rejected a present-but-empty block).
     if harnesses is None:
         if not settings.fallback_reviewer_harnesses:
             raise ResolveError(
-                f"{reviewer_dir} has no harnesses: in its REVIEWER.md and "
+                f"{reviewer_dir} has no harnesses: or override-harnesses: in its REVIEWER.md and "
                 f"settings.fallbackReviewerHarnesses is empty"
             )
         return _assign_ids(settings.fallback_reviewer_harnesses)
