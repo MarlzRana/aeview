@@ -1,0 +1,455 @@
+"""Install, check, update, restore and remove distributed reviewers. No printing — returns results.
+
+Every install goes through `_materialize` (copy the source dir's contained files, drop upstream's
+`override-harnesses:`, carry the user's own, apply `--rename`) and lands by an atomic whole-dir
+swap, so a crash leaves the old reviewer or the new one, never a mix. A lock entry records where a
+reviewer came from and the hash it installed as; a reviewer whose files no longer match is
+*modified*, and nothing overwrites it without `--force`. Deleting its lock entry by hand makes it
+the user's own (untracked), which aeview then never touches.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import uuid
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from .catalog import Candidate
+from .contenthash import (
+    REVIEWER_FILE,
+    ReviewerFilesError,
+    extract_override,
+    hash_reviewer_dir,
+    reviewer_files,
+    set_name,
+    splice_override,
+)
+from .fetch import FetchError, checkout, resolve_remote
+from .lockfile import LockError, Scope, local_path_from_lock, local_url_for_lock, read_lock
+from .schema import ReviewerLock, ReviewerLockEntry
+from .sources import ParsedSource
+
+MAX_REVIEWER_BYTES = 2 * 1024 * 1024
+MAX_REVIEWER_FILES = 200
+
+LocalState = Literal["ok", "modified", "missing"]
+UpstreamState = Literal["current", "changed", "gone", "unreachable"]
+
+
+class InstallError(Exception):
+    """One reviewer couldn't be installed/updated/restored/removed."""
+
+
+# --- sources ---------------------------------------------------------------------------------
+
+
+@dataclass(slots=True, frozen=True)
+class SourceTree:
+    root: Path  # the checkout (or the local dir) discovery and copies run against
+    parsed: ParsedSource
+    commit: str | None  # None for a local source
+
+
+@contextmanager
+def open_source(parsed: ParsedSource) -> Iterator[SourceTree]:
+    if parsed.type == "local":
+        root = Path(parsed.url)
+        if not root.is_dir():
+            raise InstallError(f"local source {parsed.display} is not a directory")
+        yield SourceTree(root, parsed, None)
+        return
+    remote = resolve_remote(parsed.url, parsed.ref)
+    with checkout(remote.url, remote.commit) as root:
+        yield SourceTree(root, parsed, remote.commit)
+
+
+# --- materialize + swap ----------------------------------------------------------------------
+
+
+def _materialize(
+    src: Path, root: Path, dest: Path, name: str, source_name: str, override: str
+) -> None:
+    """Write the installed form of reviewer `src` (contained in `root`) into the new dir `dest`."""
+    files = reviewer_files(src, root)
+    if len(files) > MAX_REVIEWER_FILES:
+        raise InstallError(f"{source_name} has {len(files)} files (limit {MAX_REVIEWER_FILES})")
+    total = sum(path.stat().st_size for _, path in files)
+    if total > MAX_REVIEWER_BYTES:
+        raise InstallError(f"{source_name} is {total} bytes (limit {MAX_REVIEWER_BYTES})")
+    dest.mkdir(parents=True)
+    for rel, path in files:
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if rel == REVIEWER_FILE:
+            text = splice_override(path.read_text(encoding="utf-8"), override)
+            if name != source_name:
+                text = set_name(text, name)
+            target.write_text(text, encoding="utf-8")
+            continue
+        shutil.copyfile(path, target)
+        shutil.copymode(path, target)
+
+
+def _stage(scope: Scope, name: str) -> Path:
+    return scope.reviewers_dir / f".{name}.tmp-{uuid.uuid4().hex[:8]}"
+
+
+def _swap_in(scope: Scope, name: str, staged: Path) -> None:
+    target = scope.reviewers_dir / name
+    old = scope.reviewers_dir / f".{name}.old-{uuid.uuid4().hex[:8]}"
+    if target.exists():
+        os.replace(target, old)
+    os.replace(staged, target)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def sweep(scope: Scope) -> None:
+    """Finish what a crashed mutation left: drop staging dirs, and restore a swapped-aside old dir
+    whose replacement never landed (otherwise drop it)."""
+    if not scope.reviewers_dir.is_dir():
+        return
+    for child in scope.reviewers_dir.iterdir():
+        if not child.name.startswith("."):
+            continue
+        if ".tmp-" in child.name:
+            shutil.rmtree(child, ignore_errors=True)
+        elif ".old-" in child.name:
+            target = scope.reviewers_dir / child.name[1:].split(".old-")[0]
+            if target.exists():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                os.replace(child, target)
+
+
+def _install_from(scope: Scope, src: Path, root: Path, name: str, source_name: str) -> str:
+    """Stage, swap in, and hash one reviewer; keeps the existing dir's `override-harnesses:`."""
+    existing = scope.reviewers_dir / name / REVIEWER_FILE
+    override = extract_override(existing.read_text(encoding="utf-8")) if existing.is_file() else ""
+    staged = _stage(scope, name)
+    try:
+        _materialize(src, root, staged, name, source_name, override)
+        digest = hash_reviewer_dir(staged)
+        _swap_in(scope, name, staged)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return digest
+
+
+def _upstream_hash(src: Path, root: Path, name: str, source_name: str) -> str:
+    with tempfile.TemporaryDirectory(prefix="aeview-hash-") as tmp:
+        dest = Path(tmp) / name
+        _materialize(src, root, dest, name, source_name, "")
+        return hash_reviewer_dir(dest)
+
+
+def local_state(scope: Scope, name: str, entry: ReviewerLockEntry) -> LocalState:
+    path = scope.reviewers_dir / name
+    if not (path / REVIEWER_FILE).is_file():
+        return "missing"
+    try:
+        return "ok" if hash_reviewer_dir(path) == entry.hash else "modified"
+    except ReviewerFilesError:
+        return "modified"
+
+
+def install_info(reviewer_dir: Path) -> tuple[ReviewerLockEntry, LocalState] | None:
+    """The lock entry + local state for a walk-up reviewer dir (`<root>/.aeview/reviewers/<name>`),
+    or None when it isn't installed by aeview (or its lock is unreadable — doctor reports that)."""
+    root = reviewer_dir.parents[2]
+    scope = Scope("global" if root == Path.home().resolve() else "project", root)
+    try:
+        entry = read_lock(scope).reviewers.get(reviewer_dir.name)
+    except LockError:
+        return None
+    return None if entry is None else (entry, local_state(scope, reviewer_dir.name, entry))
+
+
+# --- add -------------------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class AddItem:
+    candidate: Candidate
+    name: str  # the installed name (differs from candidate.name under --rename)
+    replaces: bool  # an existing dir is overwritten
+    conflict: str | None = None
+
+
+def _same_source(entry: ReviewerLockEntry, tree: SourceTree, scope: Scope, relpath: str) -> bool:
+    return entry.url == _lock_url(tree, scope) and entry.path == relpath
+
+
+def _lock_url(tree: SourceTree, scope: Scope) -> str:
+    if tree.parsed.type == "local":
+        return local_url_for_lock(Path(tree.parsed.url), scope)
+    return tree.parsed.url
+
+
+def plan_add(
+    scope: Scope,
+    lock: ReviewerLock,
+    tree: SourceTree,
+    selected: list[Candidate],
+    rename: str | None,
+    force: bool,
+) -> list[AddItem]:
+    items: list[AddItem] = []
+    for candidate in selected:
+        name = rename or candidate.name
+        exists = (scope.reviewers_dir / name).exists()
+        entry = lock.reviewers.get(name)
+        item = AddItem(candidate, name, replaces=exists)
+        if exists and not force:
+            if entry is None:
+                item.conflict = (
+                    f"{scope.reviewers_dir / name} exists and isn't managed by aeview "
+                    f"(--force to overwrite)"
+                )
+            elif not _same_source(entry, tree, scope, candidate.relpath):
+                item.conflict = (
+                    f"'{name}' is already installed from {entry.source} (--force to overwrite)"
+                )
+            elif local_state(scope, name, entry) == "modified":
+                item.conflict = _modified_msg(name)
+        items.append(item)
+    return items
+
+
+def _modified_msg(name: str) -> str:
+    return (
+        f"'{name}' has local edits; --force to overwrite them, or delete its entry from "
+        f"reviewers-lock.json to keep it as your own"
+    )
+
+
+def add_one(scope: Scope, lock: ReviewerLock, tree: SourceTree, item: AddItem) -> ReviewerLockEntry:
+    candidate = item.candidate
+    digest = _install_from(scope, candidate.path, tree.root, item.name, candidate.name)
+    entry = ReviewerLockEntry(
+        source=tree.parsed.display,
+        source_type=tree.parsed.type,
+        url=_lock_url(tree, scope),
+        ref=tree.parsed.ref,
+        commit=tree.commit,
+        path=candidate.relpath,
+        source_name=candidate.name if item.name != candidate.name else None,
+        hash=digest,
+    )
+    lock.reviewers[item.name] = entry
+    return entry
+
+
+# --- check / update --------------------------------------------------------------------------
+
+
+@dataclass(slots=True, frozen=True)
+class Upstream:
+    """Where an entry's upstream content lives — valid only inside its `inspected` block."""
+
+    src: Path
+    root: Path
+    commit: str | None
+
+
+@dataclass(slots=True)
+class EntryStatus:
+    name: str
+    entry: ReviewerLockEntry
+    local: LocalState
+    upstream: UpstreamState = "current"
+    new_commit: str | None = None  # the commit upstream is at, when it moved
+    error: str | None = None
+    updated: bool = False
+    upstream_src: Upstream | None = None
+
+    @property
+    def needs_attention(self) -> bool:
+        return self.local != "ok" or self.upstream != "current" or self.error is not None
+
+
+def select_entries(lock: ReviewerLock, names: list[str] | None) -> list[str]:
+    if not names:
+        return sorted(lock.reviewers)
+    unknown = [n for n in names if n not in lock.reviewers]
+    if unknown:
+        raise InstallError(f"not installed by aeview here: {', '.join(unknown)}")
+    return names
+
+
+@contextmanager
+def inspected(scope: Scope, lock: ReviewerLock, names: list[str]) -> Iterator[list[EntryStatus]]:
+    """Each entry's local + upstream state. Each source is resolved once and checked out at most
+    once, and the checkouts stay open for the block so `apply_update` installs exactly what was
+    inspected (and shown) — never a second, possibly newer, fetch. A reviewer whose upstream commit
+    moved but whose content didn't is `current`."""
+    statuses = [
+        EntryStatus(n, lock.reviewers[n], local_state(scope, n, lock.reviewers[n])) for n in names
+    ]
+    groups: dict[tuple[str, str, str | None], list[EntryStatus]] = {}
+    for st in statuses:
+        groups.setdefault((st.entry.source_type, st.entry.url, st.entry.ref), []).append(st)
+    with ExitStack() as stack:
+        for (source_type, url, ref), group in groups.items():
+            if source_type == "local":
+                _assess(group, local_path_from_lock(url, scope), None)
+                continue
+            try:
+                remote = resolve_remote(url, ref)
+                if all(st.entry.commit == remote.commit for st in group):
+                    continue
+                root = stack.enter_context(checkout(remote.url, remote.commit))
+            except FetchError as exc:
+                for st in group:
+                    st.upstream, st.error = "unreachable", str(exc)
+                continue
+            _assess(group, root, remote.commit)
+        yield statuses
+
+
+def _assess(group: list[EntryStatus], root: Path, commit: str | None) -> None:
+    for st in group:
+        if commit is not None and st.entry.commit == commit:
+            continue
+        src = root / st.entry.path
+        if not (src / REVIEWER_FILE).is_file() or not src.resolve().is_relative_to(root.resolve()):
+            st.upstream = "gone"
+            continue
+        st.new_commit = commit
+        source_name = st.entry.source_name or st.name
+        try:
+            changed = _upstream_hash(src, root, st.name, source_name) != st.entry.hash
+        except (InstallError, ReviewerFilesError, OSError, ValueError) as exc:
+            st.upstream, st.error = "unreachable", str(exc)
+            continue
+        st.upstream = "changed" if changed else "current"
+        st.upstream_src = Upstream(src, root, commit)
+
+
+def apply_update(scope: Scope, lock: ReviewerLock, st: EntryStatus, *, force: bool) -> None:
+    """Install `st`'s inspected upstream (inside its `inspected` block). Content-unchanged entries
+    only get their commit bumped; a modified local copy is an error without `force`."""
+    up = st.upstream_src
+    if up is None:
+        return
+    if st.upstream == "current":
+        if up.commit is not None:
+            lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit})
+        return
+    if st.local == "modified" and not force:
+        st.error = _modified_msg(st.name)
+        return
+    try:
+        digest = _install_from(scope, up.src, up.root, st.name, st.entry.source_name or st.name)
+    except (InstallError, ReviewerFilesError, OSError, ValueError) as exc:
+        st.error = str(exc)
+        return
+    lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit, "hash": digest})
+    st.updated, st.local = True, "ok"
+
+
+# --- install (restore from the lock) ---------------------------------------------------------
+
+
+@dataclass(slots=True)
+class RestoreResult:
+    name: str
+    action: Literal["kept", "restored", "error"]
+    error: str | None = None
+
+
+def restore(scope: Scope, lock: ReviewerLock, *, force: bool) -> list[RestoreResult]:
+    """Bring every locked reviewer back to exactly what the lock records: fetch at the locked
+    commit and require the locked hash. Never writes the lock (so it's inherently frozen)."""
+    results: dict[str, RestoreResult] = {}
+    todo: dict[tuple[str, str, str | None], list[str]] = {}
+    for name, entry in sorted(lock.reviewers.items()):
+        state = local_state(scope, name, entry)
+        if state == "ok":
+            results[name] = RestoreResult(name, "kept")
+        elif state == "modified" and not force:
+            results[name] = RestoreResult(name, "error", _modified_msg(name))
+        else:
+            todo.setdefault((entry.source_type, entry.url, entry.commit), []).append(name)
+
+    for (source_type, url, commit), names in todo.items():
+        try:
+            with _locked_tree(scope, source_type, url, commit) as root:
+                for name in names:
+                    results[name] = _restore_one(scope, lock.reviewers[name], name, root)
+        except (FetchError, InstallError) as exc:
+            for name in names:
+                results[name] = RestoreResult(name, "error", str(exc))
+    return [results[n] for n in sorted(results)]
+
+
+@contextmanager
+def _locked_tree(scope: Scope, source_type: str, url: str, commit: str | None) -> Iterator[Path]:
+    if source_type == "local":
+        path = local_path_from_lock(url, scope)
+        if not path.is_dir():
+            raise InstallError(f"local source {path} is not a directory")
+        yield path
+        return
+    if commit is None:
+        raise InstallError("lock entry has no commit to restore")
+    with checkout(url, commit) as root:
+        yield root
+
+
+def _restore_one(scope: Scope, entry: ReviewerLockEntry, name: str, root: Path) -> RestoreResult:
+    src = root / entry.path
+    source_name = entry.source_name or name
+    if not (src / REVIEWER_FILE).is_file() or not src.resolve().is_relative_to(root.resolve()):
+        return RestoreResult(
+            name, "error", f"{entry.path} is not in the source at the locked commit"
+        )
+    try:
+        if _upstream_hash(src, root, name, source_name) != entry.hash:
+            return RestoreResult(
+                name, "error", "source content doesn't match the lock hash (run `aeview update`)"
+            )
+        _install_from(scope, src, root, name, source_name)
+    except (InstallError, ReviewerFilesError, OSError, ValueError) as exc:
+        return RestoreResult(name, "error", str(exc))
+    return RestoreResult(name, "restored")
+
+
+# --- remove ----------------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class RemovePlan:
+    names: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def plan_remove(scope: Scope, lock: ReviewerLock, names: list[str]) -> RemovePlan:
+    plan = RemovePlan()
+    for name in names:
+        if name in lock.reviewers:
+            plan.names.append(name)
+        elif (scope.reviewers_dir / name).exists():
+            plan.errors.append(
+                f"'{name}' isn't managed by aeview (no lock entry); delete "
+                f"{scope.reviewers_dir / name} yourself"
+            )
+        else:
+            plan.errors.append(f"'{name}' is not installed in {scope.reviewers_dir}")
+    return plan
+
+
+def remove_one(scope: Scope, lock: ReviewerLock, name: str) -> None:
+    target = scope.reviewers_dir / name
+    if target.exists():
+        # Swap aside first so a crash mid-delete can't leave a half-deleted, still-discoverable dir.
+        aside = scope.reviewers_dir / f".{name}.tmp-{uuid.uuid4().hex[:8]}"
+        os.replace(target, aside)
+        shutil.rmtree(aside, ignore_errors=True)
+    del lock.reviewers[name]

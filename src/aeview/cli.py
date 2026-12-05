@@ -9,24 +9,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import json
 import os
-import re
 import sys
 import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import typer
 
-from . import __version__
+from . import __version__, installer, installui
 from .activate import select_auto_reviewers
 from .bundle import Bundle, build_bundle
+from .catalog import Candidate, Catalog, CatalogError, discover
 from .config import HarnessInstance, Settings, ensure_seeded, load_settings
+from .contenthash import ReviewerFilesError
 from .doctor import run_doctor
 from .fanout import fan_out
+from .fetch import FetchError
 from .github import (
     AmbiguousPostError,
     GitHubError,
@@ -39,11 +42,14 @@ from .github import (
     roster_status,
 )
 from .ignore import filter_resolved
+from .installer import InstallError, SourceTree
+from .lockfile import LockError, Scope, locked, read_lock, scope_for, write_lock
 from .merge import merge_reviews
 from .prompt import compose_prompt
 from .report import (
     EXIT_APPROVE,
     EXIT_ERROR,
+    EXIT_NEEDS_ATTENTION,
     exit_code,
     render_human,
     report_verdict_label,
@@ -51,6 +57,7 @@ from .report import (
 )
 from .resolve import (
     RESERVED_REVIEWER_NAMES,
+    SAFE_REVIEWER_NAME,
     DedupPromptSource,
     DiscoveredReviewer,
     ResolveError,
@@ -78,6 +85,7 @@ from .schema import (
     PrPost,
     PrTarget,
     Report,
+    ReviewerLock,
     RosterEntry,
     RunManifest,
     ScopeSpec,
@@ -85,6 +93,7 @@ from .schema import (
 )
 from .scope import ResolvedScope, ScopeError, parse_scope, repo_root
 from .scope import resolve as resolve_scope
+from .sources import ParsedSource, SourceError, parse_source
 
 app = typer.Typer(
     name="aeview",
@@ -1113,10 +1122,14 @@ def _display_path(path: Path) -> str:
 
 
 def _reviewer_row(discovered: DiscoveredReviewer, cwd: Path, settings: Settings) -> dict:
+    info = installer.install_info(discovered.source)
     row: dict = {
         "name": discovered.name,
         "source": _display_path(discovered.source),
         "shadows": [_display_path(p) for p in discovered.shadowed],
+        "installed": None
+        if info is None
+        else {"from": info[0].source, "commit": info[0].commit, "status": info[1]},
     }
     try:
         reviewer = resolve_reviewer(discovered.name, cwd, settings)
@@ -1194,6 +1207,11 @@ def reviewers(
         header = f"{r['name']} — {r['description']}" if r["description"] else r["name"]
         typer.echo(header)
         typer.echo(f"  source: {r['source']}")
+        if r["installed"]:
+            inst = r["installed"]
+            commit = f"@{inst['commit'][:7]}" if inst["commit"] else ""
+            state = "" if inst["status"] == "ok" else f" ({inst['status']})"
+            typer.echo(f"  installed from: {inst['from']}{commit}{state}")
         if r["ok"]:
             typer.echo(f"  harnesses: {', '.join(r['harnesses']) or '(none)'}")
         else:
@@ -1204,9 +1222,6 @@ def reviewers(
 
 # --- init (scaffold a repo reviewer) ---
 
-# fullmatch (not match): re's `$` also matches before a trailing newline, so `match` would let
-# a name like "foo\n" through and create a newline-bearing reviewer dir.
-_SAFE_REVIEWER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _STARTER_HARNESS_BLOCK = "harnesses:\n  - { harness: claude-code, model: claude-opus-4-8 }\n"
 
 
@@ -1247,7 +1262,7 @@ def init(
     if name in RESERVED_REVIEWER_NAMES:
         typer.echo(f"aeview: '{name}' is reserved (it's a --reviewers keyword)", err=True)
         raise typer.Exit(EXIT_ERROR)
-    if not _SAFE_REVIEWER_NAME.fullmatch(name):
+    if not SAFE_REVIEWER_NAME.fullmatch(name):
         typer.echo(
             f"aeview: invalid reviewer name '{name}' (use letters, digits, '-' or '_')", err=True
         )
@@ -1267,3 +1282,328 @@ def init(
     atomic_write_text(reviewer_md, _starter_reviewer(name, with_harness))
     typer.echo(f"created reviewer '{name}':")
     typer.echo(f"  {reviewer_md}")
+
+
+# --- reviewer distribution: add / check / update / install / remove ---
+
+_ProjectOpt = Annotated[
+    bool, typer.Option("-p", "--project", help="Use ./.aeview (the current directory).")
+]
+_GlobalOpt = Annotated[bool, typer.Option("-g", "--global", help="Use ~/.aeview.")]
+_YesOpt = Annotated[
+    bool, typer.Option("-y", "--yes", help="Skip confirmation prompts (required without a TTY).")
+]
+_ForceOpt = Annotated[
+    bool, typer.Option("--force", help="Overwrite local edits / reviewers aeview doesn't manage.")
+]
+_INSTALL_ERRORS = (InstallError, ReviewerFilesError, OSError, ValueError)
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(f"aeview: {message}", err=True)
+    raise typer.Exit(EXIT_ERROR)
+
+
+def _mutation_scope(project: bool, global_: bool, cwd: Path, verb: str) -> Scope:
+    """The one scope a mutating command acts on. No default: a flag, else (TTY) a prompt, else an
+    error — an agent never writes reviewers somewhere it didn't ask for."""
+    if project and global_:
+        _fail("pass only one of -p/--project and -g/--global")
+    if project or global_:
+        return scope_for("global" if global_ else "project", cwd)
+    if cwd.resolve() == Path.home().resolve():
+        return scope_for("global", cwd)
+    if not installui.interactive():
+        _fail(f"pass -p (./.aeview, this directory) or -g (~/.aeview) to choose where to {verb}")
+    return scope_for(installui.ask_scope(installui.err(), verb), cwd)
+
+
+def _query_scopes(project: bool, global_: bool, cwd: Path) -> list[Scope]:
+    if project and global_:
+        _fail("pass only one of -p/--project and -g/--global")
+    if project or global_:
+        return [scope_for("global" if global_ else "project", cwd)]
+    scopes = [scope_for("project", cwd), scope_for("global", cwd)]
+    return [s for i, s in enumerate(scopes) if s not in scopes[:i]]
+
+
+def _read_lock(scope: Scope) -> ReviewerLock:
+    try:
+        return read_lock(scope)
+    except LockError as exc:
+        _fail(str(exc))
+
+
+def _select_candidates(
+    catalog: Catalog, parsed: ParsedSource, tree: SourceTree, reviewer: list[str], all_: bool
+) -> list[Candidate]:
+    selectors = [s for s in (parsed.selector, *reviewer) if s]
+    valid = catalog.valid
+    if all_:
+        if selectors:
+            _fail("--all can't be combined with @name or --reviewer")
+        if not valid:
+            _fail(f"no valid reviewers in {parsed.display}")
+        return valid
+    if selectors:
+        by_name = {c.name: c for c in catalog.candidates}
+        chosen: list[Candidate] = []
+        for sel in selectors:
+            if any(ch in sel for ch in "*?["):
+                matches = [c for c in valid if fnmatch.fnmatchcase(c.name, sel)]
+                if not matches:
+                    typer.echo(f"aeview: warning: '{sel}' matched no reviewers", err=True)
+                chosen += matches
+                continue
+            candidate = by_name.get(sel)
+            if candidate is None:
+                names = ", ".join(c.name for c in valid) or "none"
+                _fail(f"no reviewer named '{sel}' in {parsed.display} (available: {names})")
+            if candidate.reviewer is None:
+                _fail(f"reviewer '{sel}' is invalid: {candidate.error}")
+            chosen.append(candidate)
+        chosen = list({c.name: c for c in chosen}.values())
+        if not chosen:
+            _fail("nothing selected")
+        return chosen
+    if not valid:
+        _fail(f"no valid reviewers in {parsed.display}")
+    if len(valid) == 1:
+        return valid
+    if not installui.interactive():
+        _fail(
+            f"{parsed.display} has {len(valid)} reviewers; select with @name, "
+            f"--reviewer <name|glob>, or --all (see --list)"
+        )
+    console = installui.err()
+    installui.render_catalog(console, tree, catalog)
+    return installui.pick(console, valid)
+
+
+@app.command()
+def add(
+    source: Annotated[
+        str,
+        typer.Argument(
+            help="owner/repo[/path][#ref][@reviewer], a git URL (GitHub/GitLab /tree/ URLs "
+            "point discovery at a subdirectory), or a ./local path."
+        ),
+    ],
+    reviewer: Annotated[
+        list[str] | None,
+        typer.Option("-r", "--reviewer", help="Reviewer to install (name or glob; repeatable)."),
+    ] = None,
+    all_: Annotated[bool, typer.Option("--all", help="Install every reviewer in the source.")] = (
+        False
+    ),
+    list_: Annotated[
+        bool, typer.Option("-l", "--list", help="List the source's reviewers; install nothing.")
+    ] = False,
+    rename: Annotated[
+        str | None, typer.Option("--rename", help="Install the one selected reviewer as this name.")
+    ] = None,
+    force: _ForceOpt = False,
+    yes: _YesOpt = False,
+    project: _ProjectOpt = False,
+    global_: _GlobalOpt = False,
+) -> None:
+    """Install reviewers from a git repository or local directory, recording them in the lock."""
+    cwd = Path.cwd()
+    settings = load_settings()
+    if rename is not None and (
+        not SAFE_REVIEWER_NAME.fullmatch(rename) or rename in RESERVED_REVIEWER_NAMES
+    ):
+        _fail(f"invalid --rename '{rename}' (use letters, digits, '-' or '_'; not 'all')")
+    try:
+        parsed = parse_source(source, cwd)
+        with installer.open_source(parsed) as tree:
+            catalog = discover(tree.root, parsed.subpath, settings)
+            if list_:
+                installui.render_catalog(installui.out(), tree, catalog)
+                return
+            for warning in catalog.warnings:
+                typer.echo(f"aeview: warning: {warning}", err=True)
+            selected = _select_candidates(catalog, parsed, tree, reviewer or [], all_)
+            if rename is not None and len(selected) != 1:
+                _fail("--rename needs exactly one selected reviewer")
+            scope = _mutation_scope(project, global_, cwd, "install")
+            _add_into(scope, tree, selected, rename, force, yes)
+    except (SourceError, FetchError, CatalogError, InstallError) as exc:
+        _fail(str(exc))
+
+
+def _add_into(
+    scope: Scope,
+    tree: SourceTree,
+    selected: list[Candidate],
+    rename: str | None,
+    force: bool,
+    yes: bool,
+) -> None:
+    with locked(scope):
+        installer.sweep(scope)
+        lock = _read_lock(scope)
+        items = installer.plan_add(scope, lock, tree, selected, rename, force)
+        conflicts = [i.conflict for i in items if i.conflict]
+        if conflicts:
+            for conflict in conflicts:
+                typer.echo(f"aeview: {conflict}", err=True)
+            raise typer.Exit(EXIT_ERROR)
+        if not yes:
+            if not installui.interactive():
+                _fail("pass -y to install without the confirmation prompt")
+            console = installui.err()
+            installui.render_add_summary(console, items, tree, scope)
+            if not installui.confirm(console, f"Install {len(items)} reviewer(s)?"):
+                typer.echo("nothing installed", err=True)
+                return
+        failed = False
+        for item in items:
+            try:
+                installer.add_one(scope, lock, tree, item)
+            except _INSTALL_ERRORS as exc:
+                failed = True
+                typer.echo(f"aeview: {item.name}: {exc}", err=True)
+                continue
+            write_lock(scope, lock)
+            typer.echo(f"installed {item.name} -> {_display_path(scope.reviewers_dir / item.name)}")
+    if failed:
+        raise typer.Exit(EXIT_ERROR)
+
+
+def _status_dict(scope: Scope, st: installer.EntryStatus) -> dict:
+    return {
+        "name": st.name,
+        "scope": scope.kind,
+        "source": st.entry.source,
+        "commit": st.entry.commit,
+        "status": installui.status_label(st),
+        "local": st.local,
+        "upstream": st.upstream,
+        "new_commit": st.new_commit,
+        "error": st.error,
+    }
+
+
+def _status_exit(statuses: list[installer.EntryStatus]) -> int:
+    if any(st.upstream == "unreachable" for st in statuses):
+        return EXIT_ERROR
+    return EXIT_NEEDS_ATTENTION if any(st.needs_attention for st in statuses) else EXIT_APPROVE
+
+
+@app.command()
+def check(
+    project: _ProjectOpt = False,
+    global_: _GlobalOpt = False,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit JSON instead of a table.")] = False,
+) -> None:
+    """Check installed reviewers for upstream updates and local edits (read-only).
+
+    Exit 0 when everything is current, 1 when anything is updatable/modified/missing/gone, 2 when
+    a source is unreachable. Checks both scopes unless -p/-g is given."""
+    rows: list[tuple[Scope, installer.EntryStatus]] = []
+    for scope in _query_scopes(project, global_, Path.cwd()):
+        lock = _read_lock(scope)
+        with installer.inspected(scope, lock, sorted(lock.reviewers)) as statuses:
+            rows += [(scope, st) for st in statuses]
+    if json_out:
+        typer.echo(json.dumps([_status_dict(scope, st) for scope, st in rows], indent=2))
+    elif rows:
+        installui.render_statuses(installui.out(), rows)
+    else:
+        typer.echo("no installed reviewers")
+    raise typer.Exit(_status_exit([st for _, st in rows]))
+
+
+@app.command()
+def update(
+    names: Annotated[
+        list[str] | None, typer.Argument(help="Reviewers to update (default: all installed).")
+    ] = None,
+    force: _ForceOpt = False,
+    yes: _YesOpt = False,
+    project: _ProjectOpt = False,
+    global_: _GlobalOpt = False,
+) -> None:
+    """Update installed reviewers to their source's latest commit (a pinned SHA never moves)."""
+    scope = _mutation_scope(project, global_, Path.cwd(), "update")
+    with locked(scope):
+        installer.sweep(scope)
+        lock = _read_lock(scope)
+        try:
+            selected = installer.select_entries(lock, names)
+        except InstallError as exc:
+            _fail(str(exc))
+        if not selected:
+            typer.echo(f"no installed reviewers in {scope.label}")
+            return
+        with installer.inspected(scope, lock, selected) as statuses:
+            changed = [st for st in statuses if st.upstream == "changed"]
+            if changed and not yes:
+                if not installui.interactive():
+                    _fail("pass -y to update without the confirmation prompt")
+                console = installui.err()
+                installui.render_update_summary(console, changed, scope)
+                if not installui.confirm(console, f"Update {len(changed)} reviewer(s)?"):
+                    typer.echo("nothing updated", err=True)
+                    return
+            for st in statuses:
+                installer.apply_update(scope, lock, st, force=force)
+            write_lock(scope, lock)
+    installui.render_statuses(installui.out(), [(scope, st) for st in statuses])
+    if any(st.error for st in statuses):
+        raise typer.Exit(EXIT_ERROR)
+
+
+@app.command()
+def install(
+    force: _ForceOpt = False,
+    global_: _GlobalOpt = False,
+) -> None:
+    """Restore the reviewers recorded in ./.aeview/reviewers-lock.json (or the global lock with -g)
+    at their locked commits, verifying each against its locked hash. Never changes the lock."""
+    scope = scope_for("global" if global_ else "project", Path.cwd())
+    with locked(scope):
+        installer.sweep(scope)
+        lock = _read_lock(scope)
+        if not lock.reviewers:
+            typer.echo(f"no reviewers in {_display_path(scope.lock_path)}")
+            return
+        results = installer.restore(scope, lock, force=force)
+    for result in results:
+        if result.error:
+            typer.echo(f"aeview: {result.name}: {result.error}", err=True)
+        else:
+            typer.echo(f"{result.action} {result.name}")
+    if any(r.error for r in results):
+        raise typer.Exit(EXIT_ERROR)
+
+
+@app.command()
+def remove(
+    names: Annotated[list[str], typer.Argument(help="Installed reviewers to remove.")],
+    yes: _YesOpt = False,
+    project: _ProjectOpt = False,
+    global_: _GlobalOpt = False,
+) -> None:
+    """Remove installed reviewers (dir + lock entry); unmanaged reviewers are refused."""
+    scope = _mutation_scope(project, global_, Path.cwd(), "remove from")
+    with locked(scope):
+        installer.sweep(scope)
+        lock = _read_lock(scope)
+        plan = installer.plan_remove(scope, lock, names)
+        if plan.errors:
+            for error in plan.errors:
+                typer.echo(f"aeview: {error}", err=True)
+            raise typer.Exit(EXIT_ERROR)
+        if not yes:
+            if not installui.interactive():
+                _fail("pass -y to remove without the confirmation prompt")
+            question = f"Remove {', '.join(plan.names)} from {scope.label}?"
+            if not installui.confirm(installui.err(), question):
+                typer.echo("nothing removed", err=True)
+                return
+        for name in plan.names:
+            installer.remove_one(scope, lock, name)
+            write_lock(scope, lock)
+            typer.echo(f"removed {name}")

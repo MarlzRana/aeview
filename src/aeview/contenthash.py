@@ -1,0 +1,192 @@
+"""The installed-reviewer integrity hash, and the frontmatter text-span operations installs need.
+
+`override-harnesses:` is the one installer-owned part of an installed reviewer: it's excluded from
+the hash, stripped from an upstream source on install, and carried across updates. All three are
+done on the raw frontmatter *text* — re-serialized YAML isn't byte-stable, so a re-dump would break
+the hash and clobber the user's formatting. The hash algorithm is documented in the README
+("Lock file content hash"); change it only with a lock-version bump.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+from pathlib import Path
+
+import yaml
+
+OVERRIDE_KEY = "override-harnesses"
+REVIEWER_FILE = "REVIEWER.md"
+EXCLUDED_DIRS = frozenset({".git", "__pycache__"})
+EXCLUDED_FILES = frozenset({".DS_Store"})
+_FENCE_OPEN = "---\n"
+_FENCE_CLOSE = "\n---"
+
+
+class ReviewerFilesError(Exception):
+    """A reviewer directory can't be collected (a file vanished or is unreadable)."""
+
+
+def _front_bounds(text: str) -> tuple[int, int] | None:
+    """Char offsets [start, end) of the frontmatter body, mirroring `config.split_frontmatter`."""
+    if not text.startswith(_FENCE_OPEN):
+        return None
+    end = text.find(_FENCE_CLOSE, len(_FENCE_OPEN) - 1)
+    if end == -1:
+        return None
+    return len(_FENCE_OPEN), end + 1  # keep the frontmatter's own trailing newline inside it
+
+
+def _key_spans(front: str, key_name: str) -> list[tuple[int, int]]:
+    """Line ranges [start, end) of every top-level `key_name` entry: from its key line to the last
+    content line of its value. Trailing blank/comment lines stay outside the span — they sit above
+    the next key and belong to it, so an override inserted mid-file strips cleanly."""
+    try:
+        node = yaml.compose(front, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return []  # malformed frontmatter is parse_reviewer's error to report, not the hash's
+    if not isinstance(node, yaml.MappingNode):
+        return []
+    lines = front.split("\n")
+    spans: list[tuple[int, int]] = []
+    for key, value in node.value:
+        if not (isinstance(key, yaml.ScalarNode) and key.value == key_name):
+            continue
+        start = key.start_mark.line
+        end = value.end_mark.line + (1 if value.end_mark.column > 0 else 0)
+        end = max(end, start + 1)
+        while end > start + 1 and _is_filler(lines[end - 1]):
+            end -= 1
+        spans.append((start, end))
+    return spans
+
+
+def _is_filler(line: str) -> bool:
+    stripped = line.strip()
+    return not stripped or stripped.startswith("#")
+
+
+def _split_override(text: str) -> tuple[str, str]:
+    """(text without any override block, the removed block lines joined) — both "" when absent."""
+    bounds = _front_bounds(text)
+    if bounds is None:
+        return text, ""
+    start, end = bounds
+    lines = text[start:end].split("\n")
+    spans = _key_spans(text[start:end], OVERRIDE_KEY)
+    if not spans:
+        return text, ""
+    removed: list[str] = []
+    for lo, hi in reversed(spans):
+        removed[:0] = lines[lo:hi]
+        del lines[lo:hi]
+    return text[:start] + "\n".join(lines) + text[end:], "\n".join(removed)
+
+
+def strip_override(text: str) -> str:
+    """The REVIEWER.md text with its `override-harnesses:` block(s) removed."""
+    return _split_override(text)[0]
+
+
+def extract_override(text: str) -> str:
+    """The raw `override-harnesses:` block lines ("" when the file has none)."""
+    return _split_override(text)[1]
+
+
+def splice_override(text: str, block: str) -> str:
+    """Replace `text`'s override with `block` (appended as the last frontmatter entry)."""
+    stripped = strip_override(text)
+    if not block:
+        return stripped
+    bounds = _front_bounds(stripped)
+    if bounds is None:
+        return stripped  # no frontmatter to carry it; parse_reviewer rejects such a file anyway
+    _, end = bounds
+    head = stripped[:end]
+    if not head.endswith("\n"):
+        head += "\n"
+    return head + block + "\n" + stripped[end:]
+
+
+def set_name(text: str, name: str) -> str:
+    """The REVIEWER.md text with its top-level `name:` replaced (for `add --rename`). Quoted so a
+    YAML-1.1 keyword name (`yes`, `null`) stays a string."""
+    bounds = _front_bounds(text)
+    spans = _key_spans(text[bounds[0] : bounds[1]], "name") if bounds else []
+    if bounds is None or len(spans) != 1:
+        raise ValueError("REVIEWER.md has no single top-level name: to rename")
+    start, end = bounds
+    lines = text[start:end].split("\n")
+    lo, hi = spans[0]
+    lines[lo:hi] = [f'name: "{name}"']
+    return text[:start] + "\n".join(lines) + text[end:]
+
+
+def reviewer_files(reviewer_dir: Path, root: Path) -> list[tuple[str, Path]]:
+    """Every file an install copies (and the hash covers): `(posix relpath, real path)`, sorted by
+    UTF-8 path bytes. Symlinks are followed only when they resolve inside `root` (the checkout, or
+    the reviewer dir itself once installed) — anything else is skipped so a hostile source can't
+    pull `~/.ssh/...` into the copy. Loops are broken by tracking visited real directories."""
+    real_root = root.resolve()
+    out: list[tuple[str, Path]] = []
+    seen_dirs: set[Path] = set()
+
+    def walk(directory: Path, rel: str) -> None:
+        real_dir = directory.resolve()
+        if real_dir in seen_dirs or not real_dir.is_relative_to(real_root):
+            return
+        seen_dirs.add(real_dir)
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError as exc:
+            raise ReviewerFilesError(f"cannot read {directory}: {exc}") from exc
+        for entry in entries:
+            child_rel = f"{rel}{entry.name}"
+            real = Path(entry.path).resolve()
+            if not real.is_relative_to(real_root):
+                continue
+            if real.is_dir():
+                if entry.name not in EXCLUDED_DIRS:
+                    walk(Path(entry.path), f"{child_rel}/")
+            elif real.is_file() and entry.name not in EXCLUDED_FILES:
+                out.append((child_rel, real))
+
+    walk(reviewer_dir, "")
+    out.sort(key=lambda item: item[0].encode("utf-8"))
+    return out
+
+
+def normalized_content(relpath: str, data: bytes) -> bytes:
+    """A file's hashed bytes: CRLF -> LF for text (no NUL byte), and the top-level REVIEWER.md with
+    its `override-harnesses:` block removed (the one installer-owned part)."""
+    if b"\0" in data:
+        return data
+    data = data.replace(b"\r\n", b"\n")
+    if relpath == REVIEWER_FILE:
+        # Not valid UTF-8 -> no frontmatter we could parse; hash as-is.
+        with contextlib.suppress(UnicodeDecodeError):
+            data = strip_override(data.decode("utf-8")).encode("utf-8")
+    return data
+
+
+def hash_files(files: list[tuple[str, bytes]]) -> str:
+    """SHA-256 over `relpath NUL len NUL content` per file, in UTF-8 path-byte order."""
+    digest = hashlib.sha256()
+    for relpath, data in sorted(files, key=lambda item: item[0].encode("utf-8")):
+        content = normalized_content(relpath, data)
+        digest.update(relpath.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(len(content)).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(content)
+    return f"sha256:{digest.hexdigest()}"
+
+
+def hash_reviewer_dir(reviewer_dir: Path, root: Path | None = None) -> str:
+    """The integrity hash of a reviewer directory (see README for the exact algorithm)."""
+    files = reviewer_files(reviewer_dir, root or reviewer_dir)
+    try:
+        return hash_files([(rel, path.read_bytes()) for rel, path in files])
+    except OSError as exc:
+        raise ReviewerFilesError(f"cannot read {reviewer_dir}: {exc}") from exc

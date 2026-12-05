@@ -13,6 +13,7 @@ the frontmatter `name`.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -34,6 +35,10 @@ _REVIEWERS = "reviewers"
 # Names that can't be reviewers because they're CLI keywords. `all` is the bulk-sweep
 # keyword for --reviewers, so a reviewer named `all` would be unreachable by name.
 RESERVED_REVIEWER_NAMES = {"all"}
+# A reviewer name is also a directory name (`init`, `add`), so it's confined to a safe charset.
+# fullmatch (not match): re's `$` also matches before a trailing newline, so `match` would let
+# a name like "foo\n" through and create a newline-bearing reviewer dir.
+SAFE_REVIEWER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 # Bounds on a user-supplied custom-schema fragment. The reviewer is a trusted checked-in artifact,
 # but the fragment is fed to make_strict_schema (which recurses) and embedded in every harness
@@ -83,7 +88,7 @@ class ReviewerFrontMatter(BaseModel):
     # Per-slot overrides of the finding output schema. Keys are a closed set (CUSTOMIZABLE_SLOTS);
     # each value is an inline JSON Schema object, a path to a `.json` schema file (relative to the
     # reviewer dir), or null to drop the slot. The skeleton is never customizable. Resolved (paths
-    # read, bounds checked) in `_load_reviewer`; kebab-case alias.
+    # read, bounds checked) in `load_reviewer`; kebab-case alias.
     custom_schemas: dict[str, object] | None = Field(default=None, alias="custom-schemas")
 
     @model_validator(mode="after")
@@ -104,7 +109,7 @@ class ReviewerFrontMatter(BaseModel):
     @model_validator(mode="after")
     def _custom_schemas_shape(self) -> ReviewerFrontMatter:
         # Shape-only here (keys ∈ the closed slot set; each value a mapping / path / null); the
-        # path read + fragment sanitize happen in _load_reviewer, which has the reviewer dir.
+        # path read + fragment sanitize happen in load_reviewer, which has the reviewer dir.
         if self.custom_schemas is None:
             return self
         unknown = sorted(set(self.custom_schemas) - set(CUSTOMIZABLE_SLOTS))
@@ -230,7 +235,7 @@ def resolve_reviewer(name: str, cwd: Path, settings: Settings) -> Reviewer:
     for rung in candidate_rungs(cwd):
         reviewer_file = _reviewer_dir(rung, name) / REVIEWER_FILE
         if reviewer_file.is_file():
-            return _load_reviewer(reviewer_file.parent, name, settings)
+            return load_reviewer(reviewer_file.parent, name, settings)
     raise ResolveError(
         f"reviewer '{name}' not found "
         f"(no .aeview/reviewers/{name}/REVIEWER.md from {cwd} up to ~/.aeview)"
@@ -255,7 +260,9 @@ def discover_reviewer_sources(cwd: Path) -> list[DiscoveredReviewer]:
         if not parent.is_dir():
             continue
         for child in sorted(parent.iterdir()):
-            if not (child / REVIEWER_FILE).is_file():
+            # Dot-dirs are never reviewers (names can't start with "."): skipping them keeps an
+            # in-progress install's `.name.tmp-*` staging dir out of discovery.
+            if child.name.startswith(".") or not (child / REVIEWER_FILE).is_file():
                 continue
             existing = found.get(child.name)
             if existing is None:
@@ -270,7 +277,7 @@ def discover_reviewers(cwd: Path) -> list[str]:
     return [d.name for d in discover_reviewer_sources(cwd)]
 
 
-def _load_reviewer(reviewer_dir: Path, dir_name: str, settings: Settings) -> Reviewer:
+def load_reviewer(reviewer_dir: Path, dir_name: str, settings: Settings) -> Reviewer:
     front, body = parse_reviewer(reviewer_dir / REVIEWER_FILE)
     if front.name != dir_name:
         raise ResolveError(

@@ -333,6 +333,34 @@ class RunManifest(BaseModel):
     pr_post: PrPost | None = None
 
 
+LockSourceType = Literal["github", "git", "local"]
+
+
+class ReviewerLockEntry(BaseModel):
+    """Where one installed reviewer came from and what it hashed to on install. Timestamp-free so
+    two branches adding different reviewers produce non-overlapping keys that merge cleanly."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: str  # human-readable: owner/repo, the git URL, or the local path as given
+    source_type: LockSourceType
+    url: str  # credential-free clone URL; a local source's dir (scope-root-relative when inside)
+    ref: str | None = None  # None = the default branch
+    commit: str | None = None  # None for a local source
+    path: str  # the reviewer dir within the source, POSIX ("." = the source root)
+    source_name: str | None = None  # the upstream name, when installed under --rename
+    hash: str  # contenthash.hash_reviewer_dir of the installed dir
+
+
+class ReviewerLock(BaseModel):
+    """`<scope>/.aeview/reviewers-lock.json` — one schema for the project and the global lock."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    reviewers: dict[str, ReviewerLockEntry] = Field(default_factory=dict)
+
+
 def review_output_json_schema() -> dict:
     """The default review JSON Schema handed to harnesses — the shape with the built-in findings
     slots. Equivalent to `compose_review_schema(None)`; kept as a named entry point because it's the
