@@ -1559,7 +1559,7 @@ def update(
     upstream that's unreachable, gone, or no longer installable)."""
     scope = _mutation_scope(project, global_, Path.cwd(), "update")
     settings = load_settings()
-    if not scope.lock_path.exists():
+    if not scope.lock_path.exists() and not scope.reviewers_dir.exists():  # nothing at all
         if names:
             _fail(f"not installed by aeview here: {', '.join(names)}")
         typer.echo(f"no installed reviewers in {scope.label}")
@@ -1596,7 +1596,7 @@ def install(
     """Restore the reviewers recorded in ./.aeview/reviewers-lock.json (or the global lock with -g)
     at their locked commits, verifying each against its locked hash. Never changes the lock."""
     scope = scope_for("global" if global_ else "project", Path.cwd())
-    if not scope.lock_path.exists():
+    if not scope.lock_path.exists() and not scope.reviewers_dir.exists():  # nothing at all
         typer.echo(f"no reviewers in {_display_path(scope.lock_path)}")
         return
     with _mutating(scope) as lock:
@@ -1622,7 +1622,7 @@ def remove(
 ) -> None:
     """Remove installed reviewers (dir + lock entry); unmanaged reviewers are refused."""
     scope = _mutation_scope(project, global_, Path.cwd(), "remove from")
-    if not scope.lock_path.exists():
+    if not scope.lock_path.exists() and not scope.reviewers_dir.exists():  # nothing at all
         _fail(f"nothing is installed in {scope.reviewers_dir}")
     with _mutating(scope) as lock:
         plan = installer.plan_remove(scope, lock, names)

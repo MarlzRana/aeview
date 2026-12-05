@@ -93,6 +93,9 @@ reads the manifest (liveness-adjusted) and renders progress; `--wait` polls to t
 - **Resume is byte-identical**: the prompt and the dedup-harness plan are **frozen in `run.json`** at
   run start; resume never recomposes or re-reads live `settings.json` for them (binary overrides are read live).
 - **All writes are atomic** (`atomic_write_text` → tmp then `os.replace`). SIGKILL can't leave a torn file.
+- **Reviewer installs are write-ahead**: every dir swap first records `{prior, intended}` lock
+  entries (`.<name>.txn-<id>.json`); `installer.sweep` settles records against the lock as written
+  (commit or roll back) — never by guessing from content hashes.
 - **Worker-sole-writer**: only the fan-out worker writes its `review.json`; only the orchestrator
   writes `run.json`/`report.json`.
 - **`reconcile_interrupted` runs before `prune`** so crashed `running` runs become terminal first.

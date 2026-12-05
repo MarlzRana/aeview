@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -352,14 +353,12 @@ def test_deleting_the_lock_entry_makes_it_yours(upstream, project):
     assert "MINE NOW" in _installed(project, "perf").read_text()
 
 
-def test_sweep_recovers_a_crashed_swap(upstream, project):
+def test_sweep_drops_staging_dirs_no_record_claims(upstream, project):
     assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
     reviewers = project / ".aeview" / "reviewers"
-    (reviewers / "perf").rename(reviewers / ".perf.old-deadbeef")  # crash between the two renames
-    (reviewers / ".sec.tmp-deadbeef").mkdir()
+    (reviewers / ".sec.tmp-deadbeef").mkdir()  # a staging copy from before any swap began
     (reviewers / ".sec.tmp-deadbeef" / "REVIEWER.md").write_text(_md("sec"))
     assert _run("update", "-p", "-y").exit_code == 0
-    assert _installed(project, "perf").exists()
     assert sorted(p.name for p in reviewers.iterdir()) == ["perf"]
 
 
@@ -582,29 +581,99 @@ def test_update_fails_when_upstream_is_gone_or_invalid(upstream, project, monkey
     assert "gone upstream" in res.output and "invalid upstream" in res.output
 
 
-def test_crash_between_swap_and_lock_write_rolls_back(upstream, project):
-    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
-    reviewers = project / ".aeview" / "reviewers"
-    # The state a SIGKILL leaves after the swap but before the lock write: new files in place,
-    # the locked content swapped aside, the lock still on the old hash.
-    shutil.copytree(reviewers / "perf", reviewers / ".perf.old-deadbeef")
-    _installed(project, "perf").write_text(_md("perf", body="HALF-APPLIED"))
-    assert _run("check", "-p").exit_code == 1  # read-only: no recovery yet
-    assert _run("update", "-p", "-y").exit_code == 0
-    assert "HALF-APPLIED" not in _installed(project, "perf").read_text()
-    assert sorted(p.name for p in reviewers.iterdir()) == ["perf"]
-    assert _run("check", "-p").exit_code == 0
+def _crash_on_lock_write(monkeypatch):
+    """Simulate SIGKILL right after the swap: the lock write raises and no cleanup sweep runs."""
+    from aeview import cli, installer
+
+    def boom(*_a, **_k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "write_lock", boom)
+    monkeypatch.setattr(installer, "sweep", lambda *_a, **_k: None)
 
 
-def test_forced_overwrite_discards_the_old_dir_after_the_lock_write(upstream, project):
+def _leftovers(project: Path) -> list[str]:
+    return sorted(p.name for p in (project / ".aeview" / "reviewers").iterdir() if p.name[0] == ".")
+
+
+def test_crashed_forced_update_of_an_edited_reviewer_is_rolled_back(upstream, project, monkeypatch):
     assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
-    _installed(project, "perf").write_text(_md("perf", body="EDIT"))
+    _installed(project, "perf").write_text(_md("perf", body="MY EDIT"))
     upstream.reviewer("perf", body="UPSTREAM")
     upstream.commit()
-    assert _run("update", "-p", "-y", "--force").exit_code == 0
-    reviewers = project / ".aeview" / "reviewers"
-    assert sorted(p.name for p in reviewers.iterdir()) == ["perf"]
-    assert "UPSTREAM" in _installed(project, "perf").read_text()
+    with monkeypatch.context() as m:
+        _crash_on_lock_write(m)
+        _run("update", "-p", "-y", "--force")
+    assert "UPSTREAM" in _installed(project, "perf").read_text()  # the half-done state
+    assert _run("check", "-p").exit_code == 1  # read-only: no recovery yet
+    _run("update", "nothing-here", "-p", "-y")  # any mutation recovers first
+    assert "MY EDIT" in _installed(project, "perf").read_text()
+    assert _leftovers(project) == []
+
+
+def test_crashed_forced_add_over_an_unmanaged_reviewer_is_rolled_back(
+    upstream, project, monkeypatch
+):
+    mine = project / ".aeview" / "reviewers" / "sec"
+    mine.mkdir(parents=True)
+    (mine / "REVIEWER.md").write_text(_md("sec", body="HAND WRITTEN"))
+    with monkeypatch.context() as m:
+        _crash_on_lock_write(m)
+        _run("add", f"{upstream.url}@sec", "-p", "-y", "--force")
+    assert "HAND WRITTEN" not in _installed(project, "sec").read_text()
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0  # recovers first
+    assert "HAND WRITTEN" in _installed(project, "sec").read_text()
+    assert "sec" not in _lock(project)["reviewers"] and _leftovers(project) == []
+
+
+def test_crashed_remove_is_rolled_back(upstream, project, monkeypatch):
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    with monkeypatch.context() as m:
+        _crash_on_lock_write(m)
+        _run("remove", "perf", "-p", "-y")
+    assert not _installed(project, "perf").exists()
+    _run("update", "nothing-here", "-p", "-y")  # recovers first, and restores nothing itself
+    assert _installed(project, "perf").exists() and "perf" in _lock(project)["reviewers"]
+    assert _leftovers(project) == []
+
+
+def test_a_committed_swap_is_kept(upstream, project, monkeypatch):
+    from aeview import installer
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    upstream.reviewer("perf", body="UPSTREAM")
+    upstream.commit()
+    with monkeypatch.context() as m:  # crash after the lock write, before the cleanup sweep
+        m.setattr(installer, "sweep", lambda *_a, **_k: None)
+        assert _run("update", "-p", "-y").exit_code == 0
+    assert any(".old-" in n for n in _leftovers(project))
+    _run("update", "-p", "-y")
+    assert "UPSTREAM" in _installed(project, "perf").read_text() and _leftovers(project) == []
+
+
+def test_a_swap_interrupted_between_its_two_moves_is_finished_or_undone(upstream, project):
+    from aeview import installer
+    from aeview.lockfile import read_lock, scope_for
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    scope = scope_for("project", project)
+    lock = read_lock(scope)
+    prior = lock.reviewers["perf"]
+    txn = installer._new_txn(scope, "perf")
+    shutil.copytree(_installed(project, "perf").parent, txn.staged)
+    (txn.staged / "REVIEWER.md").write_text(_md("perf", body="STAGED"))
+    intended = prior.model_copy(update={"hash": installer.hash_reviewer_dir(txn.staged)})
+    # A restore-style swap (intended != prior here) cut after moving the old dir aside:
+    installer.atomic_write_text(
+        txn.record,
+        installer.ReviewerTxn(
+            name="perf", prior=prior, intended=intended, had_target=True
+        ).model_dump_json(),
+    )
+    os.replace(txn.target, txn.old)
+    installer.sweep(scope, lock)  # lock still on `prior` -> undo: the original comes back
+    assert "STAGED" not in _installed(project, "perf").read_text()
+    assert _leftovers(project) == []
 
 
 def test_bare_check_covers_both_scopes(upstream, project, aeview_home):
@@ -1360,3 +1429,25 @@ def test_update_leaves_a_pinned_reviewer_alone(upstream, project):
     assert _run("update", "-p", "-y").exit_code == 0
     assert _installed(project, "perf").read_text() == before
     assert _lock(project)["reviewers"]["perf"]["commit"] == pinned
+
+
+def test_an_interrupted_restore_is_finished(upstream, project):
+    from aeview import installer
+    from aeview.lockfile import read_lock, scope_for
+
+    assert _run("add", f"{upstream.url}@perf", "-p", "-y").exit_code == 0
+    scope = scope_for("project", project)
+    lock = read_lock(scope)
+    entry = lock.reviewers["perf"]
+    txn = installer._new_txn(scope, "perf")
+    shutil.move(
+        _installed(project, "perf").parent, txn.staged
+    )  # restored copy staged, not moved in
+    installer.atomic_write_text(
+        txn.record,
+        installer.ReviewerTxn(
+            name="perf", prior=entry, intended=entry, had_target=False
+        ).model_dump_json(),
+    )
+    installer.sweep(scope, lock)  # the lock needs no change, so the swap was the commit point
+    assert _installed(project, "perf").exists() and _leftovers(project) == []

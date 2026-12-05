@@ -404,6 +404,19 @@ class ReviewerLockEntry(BaseModel):
         return self
 
 
+class ReviewerTxn(BaseModel):
+    """The write-ahead record of one reviewer-dir swap (`.<name>.txn-<id>.json`), written before
+    the dir moves. Recovery compares the lock as written against `prior` and `intended` to decide
+    whether the swap committed — never guessing from content hashes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    prior: ReviewerLockEntry | None  # the lock entry before (None: not locked)
+    intended: ReviewerLockEntry | None  # the lock entry once committed (None: removed)
+    had_target: bool  # a dir was in place before the swap
+
+
 class ReviewerLock(BaseModel):
     """`<scope>/.aeview/reviewers-lock.json` — one schema for the project and the global lock."""
 

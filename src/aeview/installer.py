@@ -15,7 +15,7 @@ import re
 import shutil
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,7 +42,14 @@ from .lockfile import (
     scope_for,
 )
 from .resolve import REVIEWER_FILE, ResolveError, load_reviewer
-from .schema import SAFE_REVIEWER_NAME, LockSourceType, ReviewerLock, ReviewerLockEntry
+from .runstore import atomic_write_text
+from .schema import (
+    SAFE_REVIEWER_NAME,
+    LockSourceType,
+    ReviewerLock,
+    ReviewerLockEntry,
+    ReviewerTxn,
+)
 from .sources import ParsedSource
 
 MAX_REVIEWER_BYTES = 2 * 1024 * 1024
@@ -66,13 +73,43 @@ INSTALL_ERRORS = (
     OSError,
     UnicodeDecodeError,
 )
-# The only dot-dirs aeview creates in a reviewers dir, built by `_txn_dir` and recognized by
-# `_TXN_DIR`: `sweep` touches nothing else, so a user's own `.drafts.old-2025` is left alone.
-_TXN_DIR = re.compile(r"\.([A-Za-z0-9_-]+)\.(tmp|old)-[0-9a-f]{8}")
+# The only dot-entries aeview creates in a reviewers dir — a swap's staged copy, the dir it
+# replaced, and its record (`_Txn`) — matched exactly, so `sweep` leaves a user's own
+# `.drafts.old-2025` alone.
+_TXN_PATH = re.compile(r"\.([A-Za-z0-9_-]+)\.(tmp|old|txn)-([0-9a-f]{8})(\.json)?")
 
 
-def _txn_dir(scope: Scope, name: str, kind: Literal["tmp", "old"]) -> Path:
-    return scope.reviewers_dir / f".{name}.{kind}-{uuid.uuid4().hex[:8]}"
+@dataclass(slots=True, frozen=True)
+class _Txn:
+    """One reviewer-dir swap's paths: the staged copy, the replaced dir set aside, the record."""
+
+    scope: Scope
+    name: str
+    id: str
+
+    def _path(self, kind: str, suffix: str = "") -> Path:
+        return self.scope.reviewers_dir / f".{self.name}.{kind}-{self.id}{suffix}"
+
+    @property
+    def target(self) -> Path:
+        return self.scope.reviewers_dir / self.name
+
+    @property
+    def staged(self) -> Path:
+        return self._path("tmp")
+
+    @property
+    def old(self) -> Path:
+        return self._path("old")
+
+    @property
+    def record(self) -> Path:
+        return self._path("txn", ".json")
+
+
+def _new_txn(scope: Scope, name: str) -> _Txn:
+    _target(scope, name)  # validates the name before it's used in a path
+    return _Txn(scope, name, uuid.uuid4().hex[:8])
 
 
 def _target(scope: Scope, name: str) -> Path:
@@ -131,13 +168,33 @@ def _materialize(
         shutil.copymode(path, target)
 
 
-def _swap_in(scope: Scope, name: str, staged: Path) -> None:
-    """Move `staged` into place, keeping the replaced dir aside as `.name.old-*` until `sweep`
-    runs after the lock write — so a crash between the swap and that write can roll back."""
-    target = _target(scope, name)
-    if target.exists():
-        os.replace(target, _txn_dir(scope, name, "old"))
-    os.replace(staged, target)
+def _swap(
+    txn: _Txn,
+    *,
+    install: bool,
+    prior: ReviewerLockEntry | None,
+    intended: ReviewerLockEntry | None,
+) -> None:
+    """Write-ahead record, then move the current dir aside and (`install`) the staged copy into
+    place. The replaced dir is kept until `sweep` sees whether the lock write that follows landed,
+    so an interrupted add/update/install/remove is rolled back or finished, never left half-done —
+    whatever the replaced dir held (edits, an unmanaged reviewer, nothing)."""
+    had_target = txn.target.exists()
+    record = ReviewerTxn(name=txn.name, prior=prior, intended=intended, had_target=had_target)
+    atomic_write_text(txn.record, record.model_dump_json())
+    if had_target:
+        os.replace(txn.target, txn.old)
+    if install:
+        os.replace(txn.staged, txn.target)
+
+
+def _discard(path: Path) -> None:
+    """Delete a dir by first moving it out of discovery's sight, so a crash mid-delete can't
+    leave a half-deleted reviewer in place."""
+    if path.exists():
+        aside = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex[:8]}")
+        os.replace(path, aside)
+        shutil.rmtree(aside, ignore_errors=True)
 
 
 def _hash_or_none(path: Path) -> str | None:
@@ -148,34 +205,46 @@ def _hash_or_none(path: Path) -> str | None:
 
 
 def sweep(scope: Scope, lock: ReviewerLock) -> None:
-    """Settle what an earlier (or this) mutation left behind, against the lock as written: drop
-    staging dirs; for each swapped-aside old dir, roll it back when it — not the dir in its place —
-    is what the lock records (the lock write never landed), and otherwise discard it. Run it
-    before a mutation (crash recovery) and after its last lock write (cleanup)."""
+    """Settle every swap an earlier (or this) mutation left behind, against the lock as written.
+    For each record: the lock holds `intended` -> committed (finish a half-done swap, drop the old
+    dir); it still holds `prior` -> the lock write never landed (put the old dir back). Then drop
+    any staging dir no record claims. Runs before a mutation (crash recovery) and after its last
+    lock write (cleanup)."""
     if not scope.reviewers_dir.is_dir():
         return
+    keep: set[str] = set()
     for child in sorted(scope.reviewers_dir.iterdir()):
-        if (m := _TXN_DIR.fullmatch(child.name)) is None:
-            continue
-        name, kind = m[1], m[2]
-        if kind == "tmp":
+        m = _TXN_PATH.fullmatch(child.name)
+        if m is not None and m[2] == "txn" and m[4] and not _settle(_Txn(scope, m[1], m[3]), lock):
+            keep.add(m[3])  # unreadable record: touch none of that swap's dirs
+    for child in sorted(scope.reviewers_dir.iterdir()):
+        m = _TXN_PATH.fullmatch(child.name)
+        if m is not None and m[2] in ("tmp", "old") and not m[4] and m[3] not in keep:
             shutil.rmtree(child, ignore_errors=True)
-            continue
-        target = scope.reviewers_dir / name
-        entry = lock.reviewers.get(name)
-        rollback = not target.exists() or (
-            entry is not None
-            and _hash_or_none(target) != entry.hash
-            and _hash_or_none(child) == entry.hash
-        )
-        if rollback:
-            if target.exists():
-                aside = _txn_dir(scope, name, "tmp")
-                os.replace(target, aside)
-                shutil.rmtree(aside, ignore_errors=True)
-            os.replace(child, target)
-        else:
-            shutil.rmtree(child, ignore_errors=True)
+
+
+def _settle(txn: _Txn, lock: ReviewerLock) -> bool:
+    """Resolve one recorded swap; False (and nothing touched) when the record can't be read."""
+    try:
+        record = ReviewerTxn.model_validate_json(txn.record.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return False
+    current = lock.reviewers.get(txn.name)
+    if current == record.intended:  # committed (a restore, where intended == prior, included)
+        if record.intended is not None and not txn.target.exists() and txn.staged.exists():
+            os.replace(txn.staged, txn.target)  # interrupted between the two moves: finish it
+        shutil.rmtree(txn.old, ignore_errors=True)
+    elif current == record.prior:  # the lock write never landed: undo the swap
+        if not record.had_target:
+            _discard(txn.target)
+        elif txn.old.exists():  # moved aside, so whatever is in place now is the new copy
+            _discard(txn.target)
+            os.replace(txn.old, txn.target)
+    # Otherwise the lock was changed by hand since: keep what's in place, drop the backup.
+    shutil.rmtree(txn.old, ignore_errors=True)
+    shutil.rmtree(txn.staged, ignore_errors=True)
+    txn.record.unlink(missing_ok=True)
+    return True
 
 
 def _install_from(
@@ -188,9 +257,11 @@ def _install_from(
     *,
     entry: ReviewerLockEntry | None,
     force: bool,
+    make_entry: Callable[[str], ReviewerLockEntry],
     expect_hash: str | None = None,
-) -> str:
-    """Stage, validate, swap in, and hash one reviewer; keeps the existing dir's
+) -> ReviewerLockEntry:
+    """Stage, validate, hash, and swap in one reviewer, returning its new lock entry
+    (`make_entry(digest)`), which the caller must write; keeps the existing dir's
     `override-harnesses:`. The staged copy must load exactly as `aeview run` would load it, so a
     broken upstream never replaces a working reviewer (or becomes the locked hash).
 
@@ -209,7 +280,8 @@ def _install_from(
         # Missing, unreadable, or a layout we can't safely cut an override from: there's no
         # override to carry, and only a forced (or missing-copy) replace gets here.
         override = ""
-    staged = _txn_dir(scope, name, "tmp")
+    txn = _new_txn(scope, name)
+    staged = txn.staged
     try:
         _materialize(src, root, staged, name, source_name, override)
         load_reviewer(staged, name, settings)
@@ -218,11 +290,13 @@ def _install_from(
         # a pre-check and this copy.
         if expect_hash is not None and digest != expect_hash:
             raise InstallError("source content doesn't match the lock hash (run `aeview update`)")
-        _swap_in(scope, name, staged)
+        intended = make_entry(digest)
+        _swap(txn, install=True, prior=entry, intended=intended)
     except BaseException:
-        shutil.rmtree(staged, ignore_errors=True)
+        if not txn.record.exists():  # before the swap began: just drop the staging copy
+            shutil.rmtree(staged, ignore_errors=True)
         raise
-    return digest
+    return intended
 
 
 def _upstream_hash(src: Path, root: Path, name: str, source_name: str) -> str:
@@ -339,7 +413,20 @@ def add_one(
     force: bool,
 ) -> ReviewerLockEntry:
     candidate = item.candidate
-    digest = _install_from(
+
+    def make_entry(digest: str) -> ReviewerLockEntry:
+        return ReviewerLockEntry(
+            source=tree.parsed.display,
+            source_type=tree.parsed.type,
+            url=_lock_url(tree, scope),
+            ref=tree.parsed.ref,
+            commit=tree.commit,
+            path=candidate.relpath,
+            source_name=candidate.name if item.name != candidate.name else None,
+            hash=digest,
+        )
+
+    entry = _install_from(
         scope,
         candidate.path,
         tree.root,
@@ -348,16 +435,7 @@ def add_one(
         settings,
         entry=lock.reviewers.get(item.name),
         force=force,
-    )
-    entry = ReviewerLockEntry(
-        source=tree.parsed.display,
-        source_type=tree.parsed.type,
-        url=_lock_url(tree, scope),
-        ref=tree.parsed.ref,
-        commit=tree.commit,
-        path=candidate.relpath,
-        source_name=candidate.name if item.name != candidate.name else None,
-        hash=digest,
+        make_entry=make_entry,
     )
     lock.reviewers[item.name] = entry
     return entry
@@ -506,18 +584,25 @@ def apply_update(
             st.entry = lock.reviewers[st.name] = st.entry.model_copy(update={"commit": up.commit})
         return
     source_name = st.entry.source_name or st.name
+    commit = up.commit if up.commit is not None else st.entry.commit
+    prior = st.entry
     try:
-        digest = _install_from(
-            scope, up.src, up.root, st.name, source_name, settings, entry=st.entry, force=force
+        new = _install_from(
+            scope,
+            up.src,
+            up.root,
+            st.name,
+            source_name,
+            settings,
+            entry=prior,
+            force=force,
+            make_entry=lambda digest: prior.model_copy(update={"commit": commit, "hash": digest}),
         )
     except INSTALL_ERRORS as exc:
         st.apply_error = str(exc)
         return
-    commit = up.commit if up.commit is not None else st.entry.commit
     # `entry` follows the lock, so what's shown after an update is the commit now installed.
-    st.entry = lock.reviewers[st.name] = st.entry.model_copy(
-        update={"commit": commit, "hash": digest}
-    )
+    st.entry = lock.reviewers[st.name] = new
     st.updated, st.local = True, "ok"
 
 
@@ -598,6 +683,7 @@ def _restore_one(
             settings,
             entry=entry,
             force=force,
+            make_entry=lambda _digest: entry,  # restore installs exactly what the lock records
             expect_hash=entry.hash,
         )
     except INSTALL_ERRORS as exc:
@@ -630,10 +716,7 @@ def plan_remove(scope: Scope, lock: ReviewerLock, names: list[str]) -> RemovePla
 
 
 def remove_one(scope: Scope, lock: ReviewerLock, name: str) -> None:
-    target = _target(scope, name)
-    if target.exists():
-        # Swap aside first so a crash mid-delete can't leave a half-deleted, still-discoverable dir.
-        aside = _txn_dir(scope, name, "tmp")
-        os.replace(target, aside)
-        shutil.rmtree(aside, ignore_errors=True)
+    """Move the dir aside (recorded, so an interrupted remove is undone) and drop its entry; the
+    caller writes the lock, and `sweep` then deletes the dir."""
+    _swap(_new_txn(scope, name), install=False, prior=lock.reviewers[name], intended=None)
     del lock.reviewers[name]
