@@ -72,7 +72,14 @@ reads the manifest (liveness-adjusted) and renders progress; `--wait` polls to t
 | `report.py` | Exit-code contract, `run_gate_dict` (the gate shape), `render_human`. No I/O. |
 | `runstore.py` | On-disk run layout, atomic `tmp→os.replace` writes, run enumeration, prune/retention, pid/crash reconciliation. |
 | `schema.py` | All canonical Pydantic models (snake_case, `extra="forbid"`) + JSON-schema helpers (`make_strict_schema`). |
-| `doctor.py` | `aeview doctor` preflight (reviewers, harness SDK/binary/auth, `gh`). |
+| `doctor.py` | `aeview doctor` preflight (reviewers, harness SDK/binary/auth, reviewer locks, `gh`). |
+| `sources.py` | `aeview add` source grammar → `ParsedSource` (github/git/local, ref, subpath, `@reviewer`). Pure. |
+| `fetch.py` | `ls-remote` ref→commit + depth-1 fetch-by-SHA checkout (hardened, non-interactive git). |
+| `catalog.py` | Anchored-shallow reviewer discovery inside a source (root `REVIEWER.md`, else `.aeview/reviewers/*`, `reviewers/*`, `*`). |
+| `contenthash.py` | The installed-reviewer hash (README spec) + `override-harnesses:`/`name:` frontmatter text-span ops. |
+| `lockfile.py` | Install `Scope`s (project = cwd, global = home) and `reviewers-lock.json` read/write/flock. |
+| `installer.py` | add/check/update/restore/remove logic: materialize, atomic dir-swap, crash sweep. No printing. |
+| `installui.py` | rich tables/prompts for those commands; renders source-controlled text as untrusted. |
 | `process.py` | Subprocess helpers (`run_sync`/`run_async`, `TIMED_OUT=124`). |
 | `harness/base.py` | The `Adapter` Protocol, `AdapterError(transient)`, `SchemaSupport`, `get_adapter` registry. |
 | `harness/{claude_code,codex,copilot,pi}.py` | The four adapters (see Harnesses). |
@@ -86,6 +93,10 @@ reads the manifest (liveness-adjusted) and renders progress; `--wait` polls to t
 - **Resume is byte-identical**: the prompt and the dedup-harness plan are **frozen in `run.json`** at
   run start; resume never recomposes or re-reads live `settings.json` for them (binary overrides are read live).
 - **All writes are atomic** (`atomic_write_text` → tmp then `os.replace`). SIGKILL can't leave a torn file.
+- **Reviewer installs are write-ahead**: every dir swap first records `{prior, intended}` lock
+  entries in `~/.aeview/txn/<scope key>/` (never in the committable reviewers dir, so planted state
+  can't be promoted); `installer.sweep` settles records against the lock as written (commit or
+  roll back) — never by guessing from content hashes.
 - **Worker-sole-writer**: only the fan-out worker writes its `review.json`; only the orchestrator
   writes `run.json`/`report.json`.
 - **`reconcile_interrupted` runs before `prune`** so crashed `running` runs become terminal first.
