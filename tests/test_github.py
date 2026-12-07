@@ -452,7 +452,7 @@ def test_resolve_pr_target_closed_pr_errors(tmp_path, stub_gh, monkeypatch):
 
 
 def test_resolve_pr_state_returns_target_head_and_base(tmp_path, stub_gh):
-    state = resolve_pr_state(tmp_path, "https://github.com/o/r/pull/7")
+    state = resolve_pr_state(tmp_path, "https://github.com/o/r/pull/7", needed_by="post-comments")
     assert state == ReviewedPr(
         target=PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r"),
         head_sha="deadbeefcafe",
@@ -463,7 +463,7 @@ def test_resolve_pr_state_returns_target_head_and_base(tmp_path, stub_gh):
 def test_resolve_pr_state_not_found_formats_url_without_hash(tmp_path, stub_gh, monkeypatch):
     monkeypatch.setenv("AEVIEW_GH_NO_PR", "1")
     with pytest.raises(GitHubError, match="PR https://github.com/o/r/pull/7") as info:
-        resolve_pr_state(tmp_path, "https://github.com/o/r/pull/7")
+        resolve_pr_state(tmp_path, "https://github.com/o/r/pull/7", needed_by="post-comments")
     assert "#https://" not in str(info.value)
     assert "without --post-comments" not in str(info.value)
 
@@ -488,7 +488,7 @@ def test_resolve_pr_state_incomplete_record_raises(tmp_path, monkeypatch, record
 
     monkeypatch.setattr(github, "run_sync", lambda *a, **k: ProcResult(0, json.dumps(record), ""))
     with pytest.raises(GitHubError, match="incomplete PR record"):
-        resolve_pr_state(tmp_path, None)
+        resolve_pr_state(tmp_path, None, needed_by="post-comments")
 
 
 # --- post_review ----------------------------------------------------------------------

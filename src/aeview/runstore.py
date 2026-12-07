@@ -126,16 +126,15 @@ def prune_runs(retention: Retention) -> list[str]:
         too_old = ts is not None and ts < cutoff
         if child in protected or not too_old:  # keep within the keepLast floor OR within ttlDays
             continue
-        # A concurrent `resume` may have taken this (old, terminal) run live since the snapshot;
-        # re-read and skip if it's now running, so we never rmtree a run being actively resumed.
+        # Acquire the per-run lock so a concurrent `resume` or `post-comments` cannot race between
+        # our liveness check and `shutil.rmtree(child)` (or lose its lock file mid-post).
+        store = RunStore(child.name)
         try:
-            if effective_overall(RunStore(child.name).read_manifest()) == _NON_TERMINAL:
-                continue
-        except OSError, ValueError:
-            continue
-        try:
-            shutil.rmtree(child)
-        except OSError:
+            with store.lock():
+                if effective_overall(store.read_manifest()) == _NON_TERMINAL:
+                    continue
+                shutil.rmtree(child)
+        except RunLockedError, RunGoneError, OSError, ValueError:
             continue
         removed.append(manifest.run_id)
     return removed

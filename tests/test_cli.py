@@ -1090,7 +1090,7 @@ def test_post_comments_cmd_rejects_non_pr_scope(
 
 
 def test_post_comments_cmd_rejects_running_run(
-    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
 ):
     import os
 
@@ -1099,9 +1099,32 @@ def test_post_comments_cmd_rejects_running_run(
     manifest.overall = "running"
     manifest.pid = os.getpid()
     store.write_manifest(manifest)
+
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
     res = CliRunner().invoke(app, ["post-comments", store.run_id])
     assert res.exit_code == 2
     assert "still running" in res.stderr
+
+    # `--force` bypasses only the duplicate-post guard, never the live-run check.
+    forced = CliRunner().invoke(app, ["post-comments", store.run_id, "--force"])
+    assert forced.exit_code == 2
+    assert "still running" in forced.stderr
+    assert not log.exists()
+    assert store.read_manifest().pr_post is None
+
+
+def test_post_comments_cmd_rejects_unreadable_frozen_diff(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    (store.bundle_dir / "inline_bundle.diff").unlink()
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+    res = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert res.exit_code == 2
+    assert "frozen diff is unreadable" in res.stderr
+    assert not log.exists()
 
 
 def test_post_comments_cmd_rejects_missing_report_and_error_verdict(
@@ -1519,8 +1542,8 @@ def test_post_comments_cmd_rereads_manifest_after_pr_state_check(
     monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
 
     # Case 1: concurrent `post-comments` finishes while our `gh pr view` is in flight.
-    def race_posted(cwd, value):
-        res = real_resolve(cwd, value)
+    def race_posted(cwd, value, **kwargs):
+        res = real_resolve(cwd, value, **kwargs)
         m = store.read_manifest()
         m.pr_post = PrPost(
             review_attempted=True,
@@ -1539,8 +1562,8 @@ def test_post_comments_cmd_rereads_manifest_after_pr_state_check(
     m.pr_post = None
     store.write_manifest(m)
 
-    def race_running(cwd, value):
-        res = real_resolve(cwd, value)
+    def race_running(cwd, value, **kwargs):
+        res = real_resolve(cwd, value, **kwargs)
         live = store.read_manifest()
         live.overall = "running"
         live.pid = os.getpid()
@@ -1573,8 +1596,8 @@ def test_post_comments_cmd_concurrent_lock_prevents_double_post(
     post_count = 0
     post_lock = threading.Lock()
 
-    def synced_resolve(cwd, value):
-        res = real_resolve(cwd, value)
+    def synced_resolve(cwd, value, **kwargs):
+        res = real_resolve(cwd, value, **kwargs)
         barrier.wait()
         return res
 
@@ -1743,3 +1766,52 @@ def test_resume_coordinates_lock_with_post_comments(
     assert post_count == 1
     after = store.read_manifest()
     assert after.overall == "done" and after.pr_post is not None and after.pr_post.review_url
+
+
+def test_prune_runs_does_not_delete_run_during_post_comments(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch
+):
+    # An old terminal run being posted by `post-comments` holds `store.lock()`, so a concurrent
+    # `prune_runs` must skip it rather than deleting the run dir mid-post.
+    from aeview import cli
+    from aeview.config import Retention
+    from aeview.runstore import prune_runs
+
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    m = store.read_manifest()
+    m.created_at = "2020-01-01T00:00:00.000000Z"
+    store.write_manifest(m)
+
+    real_post = cli.post_review
+    pruned: list[str] = []
+
+    def post_while_pruning(*args, **kwargs):
+        pruned.extend(prune_runs(Retention(keep_last=0, ttl_days=1)))
+        return real_post(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "post_review", post_while_pruning)
+    res = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert res.exit_code == 0
+    assert pruned == []
+    after = store.read_manifest()
+    assert after.overall == "done" and after.pr_post is not None and after.pr_post.review_url
+
+
+def test_resume_repairs_interrupted_completed_non_post_comments_run(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # If SIGKILL hits during manual `post-comments`, reconcile_interrupted marks a completed run
+    # `interrupted`; `resume` must restore it to `done` without posting to GitHub.
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    m = store.read_manifest()
+    m.overall = "interrupted"
+    m.finished_at = None
+    store.write_manifest(m)
+
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+    res = CliRunner().invoke(app, ["resume", store.run_id])
+    assert res.exit_code == 1
+    assert not log.exists()
+    repaired = store.read_manifest()
+    assert repaired.overall == "done" and repaired.finished_at is not None

@@ -1,9 +1,22 @@
 from __future__ import annotations
 
+import shutil
+
+import pytest
+
 from aeview import fanout
+from aeview.config import Retention
 from aeview.harness.base import HarnessOutput
-from aeview.runstore import RunStore, new_run_id
-from aeview.schema import ReviewOutput, ReviewResult, RosterEntry, Usage
+from aeview.runstore import RunGoneError, RunStore, new_run_id, prune_runs
+from aeview.schema import (
+    Invocation,
+    ReviewOutput,
+    ReviewResult,
+    RosterEntry,
+    RunManifest,
+    ScopeSpec,
+    Usage,
+)
 
 
 def _result(review_id: str, reviewer: str) -> ReviewResult:
@@ -97,3 +110,30 @@ async def test_one_reviewer_two_harnesses_writes_distinct_instance_dirs(aeview_h
         "tests__claude-code-opus",
         "tests__codex-gpt-5.5",
     ]
+
+
+def test_run_store_lock_raises_run_gone_without_recreating_dir(aeview_home):
+    store = RunStore.create(new_run_id())
+    shutil.rmtree(store.dir)
+    with pytest.raises(RunGoneError), store.lock():
+        pass
+    assert not store.dir.exists()
+
+
+def test_prune_runs_skips_locked_run_and_prunes_once_unlocked(aeview_home):
+    store = RunStore.create(new_run_id())
+    store.write_manifest(
+        RunManifest(
+            run_id=store.run_id,
+            created_at="2020-01-01T00:00:00.000000Z",
+            overall="done",
+            invocation=Invocation(reviewers=["default"], scope=ScopeSpec(type="pr")),
+            roster=[],
+        )
+    )
+    retention = Retention(keep_last=0, ttl_days=1)
+    with store.lock():
+        assert prune_runs(retention) == []
+        assert store.dir.exists()
+    assert prune_runs(retention) == [store.run_id]
+    assert not store.dir.exists()

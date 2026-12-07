@@ -378,6 +378,15 @@ class RunManifest(BaseModel):
     pr: ReviewedPr | None = None
     pr_post: PrPost | None = None
 
+    @property
+    def live_post(self) -> tuple[ReviewedPr, PrPost] | None:
+        """The `(pr, pr_post)` pair iff this run was launched with `run --post-comments` and both
+        records are present. Single predicate for `_finish_pr_post`, `_resume_progress`, and
+        `resume`'s post-only path so manual `aeview post-comments` runs never auto-post."""
+        if self.invocation.post_comments and self.pr is not None and self.pr_post is not None:
+            return self.pr, self.pr_post
+        return None
+
     @model_validator(mode="before")
     @classmethod
     def _lift_legacy_pr_post(cls, data: object) -> object:

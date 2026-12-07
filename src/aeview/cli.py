@@ -15,7 +15,8 @@ import re
 import sys
 import time
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -263,7 +264,7 @@ def run(
             typer.echo(f"aeview: {exc}", err=True)
             raise typer.Exit(EXIT_ERROR) from exc
         typer.echo(f"aeview: posted a live progress comment to PR #{pr_target.number}", err=True)
-        plan.bundle.pr_target = pr_target
+        plan = replace(plan, bundle=replace(plan.bundle, pr_target=pr_target))
         pr_post = PrPost(progress_comment_id=progress.comment_id)
     try:
         report = asyncio.run(_execute(plan, settings, cwd, run_id, pr_post, progress))
@@ -386,10 +387,9 @@ def _finish_pr_post(
     """Post the merged review, then delete the progress comment it replaces (shared by run and
     resume). The review already ran, so a GitHub failure is surfaced on stderr, never fatal; the
     progress comment then says what happened and is left for the next run's sweep."""
-    pr_info = manifest.pr
-    pr_post = manifest.pr_post
-    if not manifest.invocation.post_comments or pr_info is None or pr_post is None:
+    if (lp := manifest.live_post) is None:
         return
+    pr_info, pr_post = lp
     cwd = manifest.cwd or Path.cwd()
     if progress is not None and progress.error:
         typer.echo(f"aeview: couldn't update the progress comment ({progress.error})", err=True)
@@ -628,7 +628,7 @@ async def _execute(
         store.write_dedup_prompt_source(plan.dedup.source.text)
 
     reviewed_pr: ReviewedPr | None = None
-    if plan.bundle.scope.type == "pr" and plan.bundle.pr_target is not None:
+    if plan.bundle.pr_target is not None:
         reviewed_pr = ReviewedPr(
             target=plan.bundle.pr_target,
             head_sha=plan.bundle.head_sha,
@@ -941,6 +941,117 @@ def _emit_report(report: Report, json_out: bool) -> NoReturn:
     raise typer.Exit(exit_code(report))
 
 
+@contextlib.contextmanager
+def _locked_manifest(
+    store: RunStore,
+    rid: str,
+    *,
+    locked: str,
+    gone: str,
+    gone_detail: bool = False,
+) -> Iterator[RunManifest]:
+    """Acquire a run's exclusive lock and yield its freshly read manifest (with dir-authoritative
+    `run_id`), translating lock contention and vanished/corrupt manifests to clean exit-2 errors."""
+    try:
+        with store.lock():
+            try:
+                manifest = store.read_manifest()
+            except (OSError, ValueError) as exc:
+                raise RunGoneError(str(exc)) from exc
+            manifest.run_id = rid
+            yield manifest
+    except RunLockedError as exc:
+        typer.echo(locked, err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+    except RunGoneError as exc:
+        detail = f": {exc}" if gone_detail and str(exc) else ""
+        typer.echo(f"{gone}{detail}", err=True)
+        raise typer.Exit(EXIT_ERROR) from exc
+
+
+def _finish_complete_run_on_resume(
+    store: RunStore, manifest: RunManifest, report: Report, rid: str
+) -> None:
+    """Handle an all-done run that already has a report on `resume`: finish any pending
+    `--post-comments` post/cleanup, or repair a non-terminal state left by a crashed manual
+    `post-comments` invocation."""
+    typer.echo(f"aeview: run '{rid}' already complete; nothing to resume", err=True)
+    if manifest.live_post is not None:
+        manifest.overall, manifest.finished_at = "running", None
+        manifest.pid = os.getpid()
+        store.write_manifest(manifest)
+        try:
+            _finish_pr_post(store, manifest, report, None)
+        finally:
+            _mark_terminal(store, manifest, report)
+    elif manifest.overall not in ("done", "failed"):
+        _mark_terminal(store, manifest, report)
+
+
+def _claim_for_resume(
+    store: RunStore, rid: str, json_out: bool
+) -> tuple[RunManifest, list[RosterEntry], dict[str, str], dict[str, dict], Path]:
+    """Acquire the per-run lock, verify not running, handle the already-complete fast path, or
+    load frozen prompts/schemas and claim ownership for a resume fan-out."""
+    with _locked_manifest(
+        store,
+        rid,
+        locked=f"aeview: run '{rid}' is still running; wait for it or kill it before resuming",
+        gone=f"aeview: run '{rid}' not found",
+    ) as manifest:
+        if effective_overall(manifest) == "running":
+            typer.echo(
+                f"aeview: run '{rid}' is still running; wait for it or kill it before resuming",
+                err=True,
+            )
+            raise typer.Exit(EXIT_ERROR)
+
+        done_ids = {r.id for r in store.read_reviews() if r.status == "done"}
+        pending = [e for e in manifest.roster if e.id not in done_ids]
+        if not pending:
+            # All reviews are done. If the run already merged, finish/repair and emit;
+            # otherwise (crashed before merge) fall through to a merge-only resume.
+            try:
+                report = store.read_report()
+            except OSError, ValueError:
+                pass
+            else:
+                _finish_complete_run_on_resume(store, manifest, report, rid)
+                _emit_report(report, json_out)
+
+        # Read each reviewer's frozen prompt once (a reviewer may have several pending instances).
+        reviewer_names = list(dict.fromkeys(e.reviewer for e in pending))
+        try:
+            prompts = {r: store.read_prompt(r) for r in reviewer_names}
+        except OSError as exc:
+            typer.echo(f"aeview: cannot resume run '{rid}': {exc}", err=True)
+            raise typer.Exit(EXIT_ERROR) from exc
+        # Reuse each reviewer's frozen finding schema. A run created before custom-schemas has no
+        # schema.json; a missing (or unreadable/corrupt) one falls back to the built-in default.
+        schemas: dict[str, dict] = {}
+        for r in reviewer_names:
+            try:
+                schemas[r] = store.read_review_schema(r)
+            except OSError, ValueError:
+                continue
+
+        # Take ownership: mark running under this process so liveness tracks it; clear the old
+        # finish. Drop the stale report so a crash mid-resume can't leave `result`/`status --wait`
+        # returning the old run's verdict.
+        cwd = manifest.cwd or Path.cwd()
+        store.clear_report()
+        manifest.overall = "running"
+        manifest.finished_at = None
+        manifest.pid = os.getpid()
+        if manifest.pr_post is not None and pending:
+            # Re-running reviews produces a new report, so it gets its own review; the old one
+            # (if any) stays on the PR as that earlier report's record.
+            manifest.pr_post.review_attempted = False
+            manifest.pr_post.review_url = None
+        store.write_manifest(manifest)
+        return manifest, pending, prompts, schemas, cwd
+
+
 @app.command()
 def resume(
     run_id: Annotated[str, typer.Argument(help="Run id to resume.")],
@@ -949,93 +1060,7 @@ def resume(
     """Re-run a run's non-`done` reviews against its frozen bundle, then re-merge."""
     rid, _ = _load_manifest_or_exit(run_id)
     store = RunStore(rid)
-    # Coordinate ownership with `post-comments` (and overlapping resumes) via the per-run lock:
-    # re-read run.json, verify not running, and either finish the post-only path under the lock or
-    # write `overall="running"` with our live pid before releasing it.
-    try:
-        with store.lock():
-            try:
-                manifest = store.read_manifest()
-            except (OSError, ValueError) as exc:
-                typer.echo(f"aeview: run '{rid}' not found", err=True)
-                raise typer.Exit(EXIT_ERROR) from exc
-            manifest.run_id = rid
-            if effective_overall(manifest) == "running":
-                typer.echo(
-                    f"aeview: run '{rid}' is still running; wait for it or kill it before resuming",
-                    err=True,
-                )
-                raise typer.Exit(EXIT_ERROR)
-
-            done_ids = {r.id for r in store.read_reviews() if r.status == "done"}
-            pending = [e for e in manifest.roster if e.id not in done_ids]
-            if not pending:
-                # All reviews are done. If the run already merged, it's complete — show it and stop;
-                # otherwise (crashed before merge) fall through to a merge-only resume.
-                try:
-                    report = store.read_report()
-                except OSError, ValueError:
-                    pass
-                else:
-                    typer.echo(f"aeview: run '{rid}' already complete; nothing to resume", err=True)
-                    # A crash between the merge and the post leaves the review unposted (or the
-                    # progress comment undeleted) and the run non-terminal; finish that rather than
-                    # re-merging, holding the lock across the post so `post-comments` can't race it.
-                    if (
-                        manifest.invocation.post_comments
-                        and manifest.pr is not None
-                        and manifest.pr_post is not None
-                    ):
-                        manifest.overall, manifest.finished_at = "running", None
-                        manifest.pid = os.getpid()
-                        store.write_manifest(manifest)
-                        try:
-                            _finish_pr_post(store, manifest, report, None)
-                        finally:
-                            _mark_terminal(store, manifest, report)
-                    _emit_report(report, json_out)
-
-            # Read each reviewer's frozen prompt once (a reviewer may have several pending
-            # instances).
-            reviewer_names = list(dict.fromkeys(e.reviewer for e in pending))
-            try:
-                prompts = {r: store.read_prompt(r) for r in reviewer_names}
-            except OSError as exc:
-                typer.echo(f"aeview: cannot resume run '{rid}': {exc}", err=True)
-                raise typer.Exit(EXIT_ERROR) from exc
-            # Reuse each reviewer's frozen finding schema. A run created before custom-schemas
-            # has no schema.json; a missing (or unreadable/corrupt) one falls back to the
-            # built-in default (omit it), so an older run still resumes.
-            schemas: dict[str, dict] = {}
-            for r in reviewer_names:
-                try:
-                    schemas[r] = store.read_review_schema(r)
-                except OSError, ValueError:
-                    continue
-
-            # Take ownership: mark running under this process so liveness tracks it; clear the
-            # old finish. Drop the stale report so a crash mid-resume can't leave
-            # `result`/`status --wait` returning the old run's verdict.
-            cwd = manifest.cwd or Path.cwd()
-            store.clear_report()
-            manifest.overall = "running"
-            manifest.finished_at = None
-            manifest.pid = os.getpid()
-            if manifest.pr_post is not None and pending:
-                # Re-running reviews produces a new report, so it gets its own review; the old
-                # one (if any) stays on the PR as that earlier report's record.
-                manifest.pr_post.review_attempted = False
-                manifest.pr_post.review_url = None
-            store.write_manifest(manifest)
-    except RunLockedError as exc:
-        typer.echo(
-            f"aeview: run '{rid}' is still running; wait for it or kill it before resuming",
-            err=True,
-        )
-        raise typer.Exit(EXIT_ERROR) from exc
-    except RunGoneError as exc:
-        typer.echo(f"aeview: run '{rid}' not found", err=True)
-        raise typer.Exit(EXIT_ERROR) from exc
+    manifest, pending, prompts, schemas, cwd = _claim_for_resume(store, rid, json_out)
 
     progress = _resume_progress(store, manifest, cwd)
     settings = load_settings()
@@ -1074,15 +1099,10 @@ def _resume_progress(store: RunStore, manifest: RunManifest, cwd: Path) -> Progr
     """Bring a `--post-comments` run's progress comment back to life for the resume (or post a new
     one if it was swept). Skipped once this report's review was posted (or attempted). Unlike
     `run`, a failure here only costs the live view, so it warns instead of aborting."""
-    pr_info = manifest.pr
-    pr_post = manifest.pr_post
-    if (
-        not manifest.invocation.post_comments
-        or pr_info is None
-        or pr_post is None
-        or pr_post.review_url is not None
-        or pr_post.review_attempted
-    ):
+    if (lp := manifest.live_post) is None:
+        return None
+    pr_info, pr_post = lp
+    if pr_post.review_url is not None or pr_post.review_attempted:
         return None
     done = {r.id: r for r in store.read_reviews() if r.status == "done"}
     try:
@@ -1220,85 +1240,69 @@ def _claim_and_post(
 ) -> PostResult:
     """Acquire the per-run lock, re-validate the fresh manifest, claim liveness, post the review,
     clean up any leftover progress comment, and restore terminal state."""
-    try:
-        with store.lock():
+    with _locked_manifest(
+        store,
+        rid,
+        locked=f"aeview: run '{rid}' is already being posted by another process",
+        gone=f"aeview: run '{rid}' changed or vanished while checking PR state",
+        gone_detail=True,
+    ) as manifest:
+        _check_not_running_or_duplicate(rid, manifest, force=force)
+        report = _load_postable_report(store, rid, manifest)
+        reviews = {r.id: r for r in store.read_reviews()}
+        roster = roster_status(manifest.roster, reviews)
+
+        prev_overall = manifest.overall
+        prev_finished_at = manifest.finished_at
+        original_post = manifest.pr_post.model_copy() if manifest.pr_post is not None else None
+        pr_post = manifest.pr_post if manifest.pr_post is not None else PrPost()
+        # Keep any prior review_url intact until post_review succeeds, so a `--force` attempt
+        # that hits an ambiguous failure never erases the URL of the review that already landed.
+        pr_post.review_attempted = True
+        manifest.pr_post = pr_post
+        # Own the run while posting and cleaning up its progress comment, matching
+        # `_run_reviews_and_merge` and the post-only path in `resume`: a concurrent `resume`,
+        # `prune_runs`, or progress sweep sees a live run and won't delete or clobber it.
+        manifest.overall = "running"
+        manifest.finished_at = None
+        manifest.pid = os.getpid()
+        store.write_manifest(manifest)
+
+        try:
             try:
-                manifest = store.read_manifest()
-            except (OSError, ValueError) as exc:
-                typer.echo(
-                    f"aeview: run '{rid}' changed or vanished while checking PR state: {exc}",
-                    err=True,
+                posted = post_review(
+                    live.target,
+                    report,
+                    rid,
+                    diff,
+                    reviewed_head,
+                    cwd,
+                    roster=roster,
                 )
+            except AmbiguousPostError as exc:
+                typer.echo(f"aeview: {exc}", err=True)
                 raise typer.Exit(EXIT_ERROR) from exc
-            manifest.run_id = rid
-            _check_not_running_or_duplicate(rid, manifest, force=force)
-            report = _load_postable_report(store, rid, manifest)
-            reviews = {r.id: r for r in store.read_reviews()}
-            roster = roster_status(manifest.roster, reviews)
+            except GitHubError as exc:
+                # Definite rejection: nothing was posted. Restore the exact prior PrPost
+                # snapshot so a retry isn't blocked (and --force keeps any earlier review_url).
+                manifest.pr_post = original_post
+                typer.echo(f"aeview: {exc}", err=True)
+                raise typer.Exit(EXIT_ERROR) from exc
 
-            prev_overall = manifest.overall
-            prev_finished_at = manifest.finished_at
-            original_post = manifest.pr_post.model_copy() if manifest.pr_post is not None else None
-            pr_post = manifest.pr_post if manifest.pr_post is not None else PrPost()
-            # Keep any prior review_url intact until post_review succeeds, so a `--force` attempt
-            # that hits an ambiguous failure never erases the URL of the review that already landed.
-            pr_post.review_attempted = True
-            manifest.pr_post = pr_post
-            # Own the run while posting and cleaning up its progress comment, matching
-            # `_run_reviews_and_merge` and the post-only path in `resume`: a concurrent `resume`,
-            # `prune_runs`, or progress sweep sees a live run and won't delete or clobber it.
-            manifest.overall = "running"
-            manifest.finished_at = None
-            manifest.pid = os.getpid()
+            pr_post.review_url = posted.url
             store.write_manifest(manifest)
-
-            try:
-                try:
-                    posted = post_review(
-                        live.target,
-                        report,
-                        rid,
-                        diff,
-                        reviewed_head,
-                        cwd,
-                        roster=roster,
-                    )
-                except AmbiguousPostError as exc:
-                    typer.echo(f"aeview: {exc}", err=True)
-                    raise typer.Exit(EXIT_ERROR) from exc
-                except GitHubError as exc:
-                    # Definite rejection: nothing was posted. Restore the exact prior PrPost
-                    # snapshot so a retry isn't blocked (and --force keeps any earlier review_url).
-                    manifest.pr_post = original_post
-                    typer.echo(f"aeview: {exc}", err=True)
-                    raise typer.Exit(EXIT_ERROR) from exc
-
-                pr_post.review_url = posted.url
+            if pr_post.progress_comment_id is not None and delete_comment(
+                live.target, pr_post.progress_comment_id, cwd
+            ):
+                pr_post.progress_comment_id = None
+        finally:
+            if prev_overall == "running":
+                _mark_terminal(store, manifest, report)
+            else:
+                manifest.overall = prev_overall
+                manifest.finished_at = prev_finished_at
                 store.write_manifest(manifest)
-                if pr_post.progress_comment_id is not None and delete_comment(
-                    live.target, pr_post.progress_comment_id, cwd
-                ):
-                    pr_post.progress_comment_id = None
-            finally:
-                if prev_overall == "running":
-                    _mark_terminal(store, manifest, report)
-                else:
-                    manifest.overall = prev_overall
-                    manifest.finished_at = prev_finished_at
-                    store.write_manifest(manifest)
-            return posted
-    except RunLockedError as exc:
-        typer.echo(
-            f"aeview: run '{rid}' is already being posted by another process",
-            err=True,
-        )
-        raise typer.Exit(EXIT_ERROR) from exc
-    except RunGoneError as exc:
-        typer.echo(
-            f"aeview: run '{rid}' changed or vanished while checking PR state: {exc}",
-            err=True,
-        )
-        raise typer.Exit(EXIT_ERROR) from exc
+        return posted
 
 
 @app.command("post-comments")
@@ -1358,7 +1362,7 @@ def post_comments_cmd(
     # (e.g. a temporary PR worktree removed after the review finished).
     cwd = manifest.cwd if manifest.cwd is not None and manifest.cwd.is_dir() else Path.cwd()
     try:
-        live = resolve_pr_state(cwd, recorded_pr.target.url)
+        live = resolve_pr_state(cwd, recorded_pr.target.url, needed_by="post-comments")
     except GitHubError as exc:
         typer.echo(f"aeview: {exc}", err=True)
         raise typer.Exit(EXIT_ERROR) from exc

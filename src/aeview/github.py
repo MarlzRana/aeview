@@ -112,8 +112,8 @@ def resolve_pr_state(
     cwd: Path,
     value: str | None,
     *,
-    needed_by: str = "post-comments",
-    not_found_hint: str = "",
+    needed_by: str,
+    not_found_hint: str | None = None,
 ) -> ReviewedPr:
     """Resolve an open PR and its live head/base refs. `value` is a PR number, PR URL, or None for
     the current branch's PR. Raises GitHubError if gh fails, no PR exists, or the PR isn't open."""
@@ -125,7 +125,7 @@ def resolve_pr_state(
     if res.returncode != 0:
         where = _pr_ref_label(value)
         detail = res.stderr.strip()
-        hint = f" {not_found_hint}" if not_found_hint else ""
+        hint = f" {not_found_hint}" if not_found_hint is not None else ""
         raise GitHubError(
             f"{needed_by} needs {where}, but `gh pr view` found none"
             + (f" ({detail})" if detail else "")

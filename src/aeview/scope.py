@@ -445,15 +445,6 @@ def _pr_snapshot(cwd: Path, value: str | None) -> ReviewedPr | None:
     return ReviewedPr.from_gh_record(data) if data is not None else None
 
 
-def _bracketed_base(before: ReviewedPr | None, after: ReviewedPr | None) -> str | None:
-    """Return the PR base branch when consistent across the diff fetch, else None."""
-    if before is None:
-        return None
-    if after is not None and before.base_ref != after.base_ref:
-        return None
-    return before.base_ref
-
-
 def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedScope:
     # capture_head is set on every real `aeview run --scope pr` (skipped on dry-run and direct
     # calls without capture). We bracket the diff fetch with two PR snapshots: if both headRefOid
@@ -464,27 +455,27 @@ def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedSco
     before = _pr_snapshot(cwd, value) if capture_head else None
     args = ["pr", "diff"] + ([value] if value else [])
     diff = _gh(args, cwd)
-    head_sha: str | None = None
-    pr_target: PrTarget | None = None
-    base: str | None = None
-    if capture_head:
-        # Short-circuit the post-diff read when the pre-diff snapshot failed or had no head SHA.
-        after = _pr_snapshot(cwd, value) if before and before.head_sha else None
-        if after is not None:
-            pr_target = after.target
-        elif before is not None:
-            pr_target = before.target
-        stable = (
-            before is not None
-            and after is not None
-            and (before.head_sha, before.base_ref) == (after.head_sha, after.base_ref)
-        )
-        head_sha = before.head_sha if stable and before is not None else None
-        base = _bracketed_base(before, after)
-    if base is None and before is None and not value:
-        base = _pr_base(cwd)
     # PR diff is fetched over the network; the read-only sandbox blocks re-fetching, so
     # self-collect must read the frozen diff file rather than re-run gh -> no inspect cmd.
+    if not capture_head:
+        base = _pr_base(cwd) if not value else None
+        return _result("pr", base, diff, [], notice=notice)
+
+    # Short-circuit the post-diff read when the pre-diff snapshot failed or had no head SHA.
+    after = _pr_snapshot(cwd, value) if before and before.head_sha else None
+    snap = after or before
+    pr_target = snap.target if snap is not None else None
+    stable = (
+        before is not None
+        and after is not None
+        and (before.head_sha, before.base_ref) == (after.head_sha, after.base_ref)
+    )
+    head_sha = before.head_sha if stable and before is not None else None
+    base: str | None = None
+    if before is not None and (after is None or before.base_ref == after.base_ref):
+        base = before.base_ref
+    elif before is None and not value:
+        base = _pr_base(cwd)
     return _result("pr", base, diff, [], head_sha=head_sha, pr_target=pr_target, notice=notice)
 
 
