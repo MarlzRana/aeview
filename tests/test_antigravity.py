@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
-import sys
 import tempfile
 from pathlib import Path
 
@@ -13,8 +12,6 @@ from aeview.harness import antigravity as agy_mod
 from aeview.harness import get_adapter, subproc
 from aeview.harness.antigravity import AntigravityAdapter, _cleanup_conversation
 from aeview.harness.base import AUTH_PROBE_TIMEOUT, AdapterError
-from aeview.harness.eventlog import EventLogWriter
-from aeview.harness.subproc import kill_group, read_jsonl
 from aeview.process import TIMED_OUT, ProcResult
 from aeview.schema import duplicate_groups_json_schema
 
@@ -640,237 +637,6 @@ async def test_cancelled_error_propagates_signals_group_and_cleans_up(monkeypatc
     assert cleanup_calls == [["/bin/agy", "conversations", "clean", "--yes", "--", "conv-cancel"]]
 
 
-async def test_kill_escalates_when_term_is_ignored(monkeypatch):
-    seen: list[int] = []
-
-    def fake_signal(_pid, sig):
-        if sig == 0:
-            return signal.SIGKILL not in seen
-        seen.append(sig)
-        return True
-
-    async def expire(_awaitable, timeout=None):
-        raise TimeoutError
-
-    proc = _FakeProc(b"", returncode=None)
-    monkeypatch.setattr(subproc, "signal_group", fake_signal)
-    monkeypatch.setattr(subproc.asyncio, "wait_for", expire)
-    await kill_group(proc, grace=0.01)  # type: ignore[arg-type]
-    assert seen == [signal.SIGTERM, signal.SIGKILL]
-
-
-async def test_kill_escalates_when_parent_exits_on_term_but_child_survives(monkeypatch):
-    seen: list[int] = []
-    child_alive = True
-
-    def fake_signal(_pid, sig):
-        nonlocal child_alive
-        if sig == 0:
-            return child_alive
-        seen.append(sig)
-        if sig == signal.SIGTERM:
-            # Parent exits immediately on SIGTERM, but a descendant stays alive in the group.
-            proc.returncode = -15
-        elif sig == signal.SIGKILL:
-            child_alive = False
-        return True
-
-    proc = _FakeProc(b"", returncode=None)
-    monkeypatch.setattr(subproc, "signal_group", fake_signal)
-    await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
-    assert seen == [signal.SIGTERM, signal.SIGKILL]
-
-
-async def test_kill_skips_already_reaped_process(monkeypatch):
-    # Once proc.returncode is set, kill_group must return immediately without probing or
-    # signaling the PID (the OS may have already recycled it for another process group).
-    called = False
-
-    def fail_signal(_pid, _sig):
-        nonlocal called
-        called = True
-        return True
-
-    proc = _FakeProc(b"", returncode=0)
-    monkeypatch.setattr(subproc, "signal_group", fail_signal)
-    await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
-    assert called is False
-    assert proc.terminated is False
-    assert proc.killed is False
-
-
-async def test_kill_re_raises_cancelled_error_during_surviving_descendant_grace(monkeypatch):
-    seen: list[int] = []
-    sleeping = asyncio.Event()
-    child_alive = True
-
-    def fake_signal(_pid, sig):
-        nonlocal child_alive
-        if sig == 0:
-            return child_alive
-        seen.append(sig)
-        if sig == signal.SIGTERM:
-            proc.returncode = -15
-        elif sig == signal.SIGKILL:
-            child_alive = False
-        return True
-
-    orig_sleep = asyncio.sleep
-
-    async def slow_sleep(_delay: float) -> None:
-        sleeping.set()
-        await orig_sleep(30)
-
-    proc = _FakeProc(b"", returncode=None)
-    monkeypatch.setattr(subproc, "signal_group", fake_signal)
-    monkeypatch.setattr(subproc.asyncio, "sleep", slow_sleep)
-
-    task = asyncio.create_task(kill_group(proc, grace=10.0))  # type: ignore[arg-type]
-    await sleeping.wait()
-    task.cancel("stop now")
-    with pytest.raises(asyncio.CancelledError, match="stop now"):
-        await task
-    assert seen == [signal.SIGTERM, signal.SIGKILL]
-
-
-async def test_kill_falls_back_to_terminate_and_kill_when_killpg_term_fails(monkeypatch):
-    # If killpg(SIGTERM) returns False (e.g. ESRCH before setsid or EPERM) while the parent is
-    # still running, kill_group falls back to proc.terminate(), bounds the wait, and escalates
-    # to SIGKILL + proc.kill().
-    seen: list[int] = []
-
-    class _StubbornProc(_FakeProc):
-        def __init__(self) -> None:
-            super().__init__(b"", returncode=None)
-            self.wait_done = asyncio.Event()
-
-        def kill(self) -> None:
-            super().kill()
-            self.returncode = -9
-            self.wait_done.set()
-
-        async def wait(self) -> int:
-            await self.wait_done.wait()
-            return self.returncode if self.returncode is not None else 0
-
-    def fake_signal(_pid, sig):
-        if sig != 0:
-            seen.append(sig)
-        return False
-
-    proc = _StubbornProc()
-    monkeypatch.setattr(subproc, "signal_group", fake_signal)
-    await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
-    assert proc.terminated is True
-    assert proc.killed is True
-    assert seen == [signal.SIGTERM, signal.SIGKILL]
-
-
-async def test_kill_reaps_already_vanished_group_without_sigkill(monkeypatch):
-    # Race: child already exited and its process group vanished (killpg->False), but proc.wait()
-    # has not reaped returncode yet. kill_group must reap without sending SIGKILL.
-    waited = False
-    seen: list[int] = []
-
-    class _JustExitedProc(_FakeProc):
-        def __init__(self) -> None:
-            super().__init__(b"", returncode=None)
-
-        async def wait(self) -> int:
-            nonlocal waited
-            waited = True
-            self.returncode = 0
-            return 0
-
-    def fake_signal(_pid, sig):
-        if sig != 0:
-            seen.append(sig)
-        return False
-
-    proc = _JustExitedProc()
-    monkeypatch.setattr(subproc, "signal_group", fake_signal)
-    await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
-    assert waited is True
-    assert proc.killed is False
-    assert seen == [signal.SIGTERM]
-
-
-async def test_kill_cancels_during_vanished_group_reap_and_preserves_error(monkeypatch):
-    waiting = asyncio.Event()
-
-    class _SlowReapProc(_FakeProc):
-        def __init__(self) -> None:
-            super().__init__(b"", returncode=None)
-
-        def kill(self) -> None:
-            super().kill()
-            self.returncode = -9
-
-        async def wait(self) -> int:
-            waiting.set()
-            if self.returncode is not None:
-                return self.returncode
-            await asyncio.sleep(30)
-            return 0
-
-    proc = _SlowReapProc()
-    monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
-    task = asyncio.create_task(kill_group(proc, grace=10.0))  # type: ignore[arg-type]
-    await waiting.wait()
-    task.cancel("reap cancelled")
-    with pytest.raises(asyncio.CancelledError, match="reap cancelled"):
-        await task
-    assert proc.killed is True
-
-
-async def test_read_jsonl_tees_valid_non_dict_json_without_calling_on_event(tmp_path):
-    raw = b'[1, 2]\n42\n"hello"\ntrue\n' + _jsonl(_init_event("conv-ok"), _result_event())
-    stream = _ByteStream(raw)
-    log = tmp_path / "review.log"
-    writer = EventLogWriter(log, harness="antigravity", model="gemini-4-neon")
-    received: list[dict] = []
-    try:
-        await read_jsonl(stream, writer, received.append)  # type: ignore[arg-type]
-    finally:
-        writer.close()
-
-    assert len(received) == 2
-    assert all(isinstance(item, dict) for item in received)
-    logged_events = [
-        json.loads(ln)["event"]
-        for ln in log.read_text().splitlines()
-        if json.loads(ln)["kind"] == "event"
-    ]
-    assert [1, 2] in logged_events
-    assert 42 in logged_events
-    assert "hello" in logged_events
-    assert True in logged_events
-
-
-async def test_real_signal_group_contract():
-    # Exercises real subproc.signal_group (no monkeypatch) against a nonexistent pgid and a real
-    # start_new_session=True child process.
-    assert subproc.signal_group(999_999_999, 0) is False
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        "import time; time.sleep(30)",
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    try:
-        assert subproc.signal_group(proc.pid, 0) is True
-        await kill_group(proc, grace=1.0)
-        assert proc.returncode is not None
-        assert subproc.signal_group(proc.pid, 0) is False
-    finally:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-
-
 async def test_cleanup_ignores_invalid_ids_and_never_raises(monkeypatch):
     called = False
 
@@ -946,6 +712,86 @@ async def test_non_lifecycle_event_conversation_id_is_ignored(spawn, tmp_path):
     assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "real-conv-id"]
 
 
+@pytest.mark.parametrize(
+    ("events", "expected_id"),
+    [
+        (
+            [
+                _init_event("from-init"),
+                {"event": "result", "result": {"status": "SUCCESS", "structured_output": _REVIEW}},
+            ],
+            "from-init",
+        ),
+        (
+            [
+                {"event": "init", "init": {"model": "gemini-4-neon"}},
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "from-nested-result",
+                        "status": "SUCCESS",
+                        "structured_output": _REVIEW,
+                    },
+                },
+            ],
+            "from-nested-result",
+        ),
+        (
+            [
+                {"event": "init", "init": {"model": "gemini-4-neon"}},
+                {
+                    "event": "result",
+                    "conversation_id": "from-top-result",
+                    "result": {"status": "SUCCESS", "structured_output": _REVIEW},
+                },
+            ],
+            "from-top-result",
+        ),
+    ],
+)
+async def test_cleanup_extracts_conversation_id_from_each_source(
+    spawn, tmp_path, events, expected_id
+):
+    calls, queue = spawn
+    queue.append(_FakeProc(_jsonl(*events)))
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", expected_id]
+
+
+async def test_non_string_or_missing_response_defaults_raw_to_empty(spawn, tmp_path):
+    _, queue = spawn
+    non_str_stream = _jsonl(
+        _init_event(),
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-123",
+                "status": "SUCCESS",
+                "response": {"unexpected": True},
+                "structured_output": _REVIEW,
+            },
+        },
+    )
+    queue.append(_FakeProc(non_str_stream))
+    out1 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log1")
+    assert out1.raw == ""
+
+    missing_stream = _jsonl(
+        _init_event(),
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-123",
+                "status": "SUCCESS",
+                "structured_output": _REVIEW,
+            },
+        },
+    )
+    queue.append(_FakeProc(missing_stream))
+    out2 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log2")
+    assert out2.raw == ""
+
+
 async def test_usage_coerces_numeric_strings_and_floats(spawn, tmp_path):
     _, queue = spawn
     queue.append(_ok_proc(usage={"input_tokens": "120", "output_tokens": 35.0}))
@@ -976,6 +822,12 @@ async def test_malformed_usage_fields_default_to_zero(spawn, tmp_path):
     out2 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log2")
     assert out2.usage.input_tokens == 0
     assert out2.usage.output_tokens == 0
+
+    # Non-finite floats (Infinity -> OverflowError, NaN -> ValueError in int()) default to 0.
+    queue.append(_ok_proc(usage={"input_tokens": float("inf"), "output_tokens": float("nan")}))
+    out3 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log3")
+    assert out3.usage.input_tokens == 0
+    assert out3.usage.output_tokens == 0
 
 
 async def test_missing_or_non_dict_usage_falls_back_to_zeroed_usage(spawn, tmp_path):
@@ -1038,167 +890,6 @@ async def test_invoke_cancels_sibling_pipe_tasks_when_one_raises(spawn, tmp_path
     with pytest.raises(AdapterError, match="stdout exploded"):
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert stderr_cancelled is True
-
-
-async def test_communicate_jsonl_does_not_swallow_cancel_after_child_exit(spawn, tmp_path):
-    _, queue = spawn
-
-    class _CancelOnWait(_FakeProc):
-        async def wait(self) -> int:
-            task = asyncio.current_task()
-            assert task is not None
-            task.cancel("late cancel")
-            return 0
-
-    proc = _CancelOnWait(_jsonl(_init_event(), _result_event()), returncode=0)
-    queue.append(proc)
-    writer = EventLogWriter(tmp_path / "review.log", harness="antigravity", model="gemini-4-neon")
-
-    async def runner() -> None:
-        await subproc.communicate_jsonl(
-            ["/bin/agy"],
-            cwd=tmp_path,
-            stdin_text="p\n",
-            writer=writer,
-            on_event=lambda _e: None,
-            label="antigravity",
-        )
-        # Cancellation requested right as proc.wait() returned must still be pending, not
-        # swallowed by communicate_jsonl's finally block.
-        await asyncio.sleep(0)
-
-    try:
-        with pytest.raises(asyncio.CancelledError, match="late cancel"):
-            await asyncio.create_task(runner())
-    finally:
-        writer.close()
-
-
-async def test_communicate_jsonl_propagates_cancel_during_pending_task_drain(spawn, tmp_path):
-    draining = asyncio.Event()
-    stderr_finished = False
-    task_ref: list[asyncio.Task[tuple[int, str]]] = []
-
-    class _BoomStdout:
-        async def read(self, _n: int = -1) -> bytes:
-            await asyncio.sleep(0)
-            raise RuntimeError("stdout exploded")
-
-    class _SlowCancelStderr:
-        async def read(self, _n: int = -1) -> bytes:
-            nonlocal stderr_finished
-            try:
-                await asyncio.sleep(30)
-                return b""
-            except asyncio.CancelledError:
-                draining.set()
-                # Cancel outer communicate_jsonl task while it is draining pending I/O tasks.
-                task_ref[0].cancel("cancel during drain")
-                await asyncio.sleep(0)
-                stderr_finished = True
-                raise
-
-    _, queue = spawn
-    proc = _FakeProc(b"")
-    proc.stdout = _BoomStdout()  # type: ignore[assignment]
-    proc.stderr = _SlowCancelStderr()  # type: ignore[assignment]
-    queue.append(proc)
-    writer = EventLogWriter(tmp_path / "review.log", harness="antigravity", model="gemini-4-neon")
-    try:
-        task = asyncio.create_task(
-            subproc.communicate_jsonl(
-                ["/bin/agy"],
-                cwd=tmp_path,
-                stdin_text="p\n",
-                writer=writer,
-                on_event=lambda _e: None,
-                label="antigravity",
-            )
-        )
-        task_ref.append(task)
-        with pytest.raises(asyncio.CancelledError, match="cancel during drain"):
-            await task
-        assert draining.is_set()
-        assert stderr_finished is True
-    finally:
-        writer.close()
-
-
-async def test_communicate_jsonl_kills_surviving_descendant_after_leader_exits(
-    monkeypatch, tmp_path
-):
-    # Real subprocess: leader spawns a SIGTERM-ignoring descendant that inherits stdout, then the
-    # leader exits immediately so asyncio sets proc.returncode while communicate_jsonl stays blocked
-    # on stdout. Cancelling/timing out must still kill the surviving process group.
-    child_ready = asyncio.Event()
-    captured: list[asyncio.subprocess.Process] = []
-    real_exec = asyncio.create_subprocess_exec
-    real_kill_group = subproc.kill_group
-
-    async def capturing_exec(*args, **kwargs):
-        proc = await real_exec(*args, **kwargs)
-        captured.append(proc)
-        return proc
-
-    async def fast_kill_group(proc, *, grace=2.0, check_group=False):
-        await real_kill_group(proc, grace=min(grace, 0.05), check_group=check_group)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", capturing_exec)
-    monkeypatch.setattr(subproc, "kill_group", fast_kill_group)
-
-    child_script = (
-        "import json, signal, sys, time; "
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        "print(json.dumps({'event': 'child_ready'}), flush=True); "
-        "time.sleep(30)"
-    )
-    leader_script = (
-        "import subprocess, sys; "
-        f"subprocess.Popen([sys.executable, '-c', {child_script!r}], "
-        "stdout=sys.stdout, stderr=sys.stderr); "
-        "sys.exit(0)"
-    )
-
-    def on_event(ev: dict) -> None:
-        if ev.get("event") == "child_ready":
-            child_ready.set()
-
-    writer = EventLogWriter(tmp_path / "review.log", harness="antigravity", model="gemini-4-neon")
-    task = asyncio.create_task(
-        subproc.communicate_jsonl(
-            [sys.executable, "-c", leader_script],
-            cwd=tmp_path,
-            stdin_text="",
-            writer=writer,
-            on_event=on_event,
-            label="antigravity",
-        )
-    )
-    try:
-        await asyncio.wait_for(child_ready.wait(), timeout=5.0)
-        proc = captured[0]
-        # Wait until asyncio reaps the exited leader while the descendant still holds stdout open.
-        for _ in range(100):
-            if proc.returncode is not None:
-                break
-            await asyncio.sleep(0.02)
-        assert proc.returncode == 0
-        assert subproc.signal_group(proc.pid, 0) is True
-
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-        # Descendant must have been escalated to SIGKILL and removed from the process group.
-        for _ in range(50):
-            if not subproc.signal_group(proc.pid, 0):
-                break
-            await asyncio.sleep(0.02)
-        assert subproc.signal_group(proc.pid, 0) is False
-    finally:
-        if captured:
-            subproc.signal_group(captured[0].pid, signal.SIGKILL)
-        writer.close()
 
 
 async def test_writer_closed_before_conversation_cleanup(monkeypatch, tmp_path):

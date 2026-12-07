@@ -283,13 +283,14 @@ def _write_schema_file(schema: dict) -> Path:
         ) from exc
     path = Path(raw_path)
     try:
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(schema, fh)
-        except OSError as exc:
-            raise AdapterError(
-                f"antigravity failed to write schema file: {exc}", transient=False
-            ) from exc
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(schema, fh)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        raise AdapterError(
+            f"antigravity failed to write schema file: {exc}", transient=False
+        ) from exc
     except BaseException:
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
