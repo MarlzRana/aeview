@@ -71,7 +71,7 @@ def _iter_run_dirs() -> Iterator[tuple[Path, RunManifest]]:
     if not root.is_dir():
         return
     for child in root.iterdir():
-        if not child.is_dir():
+        if not child.is_dir() or child.name.startswith("."):
             continue
         try:
             # read + parse in one guard: OSError (missing/unreadable run.json) and ValueError —
@@ -126,14 +126,22 @@ def prune_runs(retention: Retention) -> list[str]:
         too_old = ts is not None and ts < cutoff
         if child in protected or not too_old:  # keep within the keepLast floor OR within ttlDays
             continue
-        # Acquire the per-run lock so a concurrent `resume` or `post-comments` cannot race between
-        # our liveness check and `shutil.rmtree(child)` (or lose its lock file mid-post).
+        # Acquire the per-run lock and atomically rename the dir to a dot-prefixed staging sibling
+        # before `shutil.rmtree`: a concurrent `store.lock()` hits `FileNotFoundError` ->
+        # `RunGoneError` instead of creating a new `.lock` inode inside the directory being pruned.
         store = RunStore(child.name)
         try:
             with store.lock():
                 if effective_overall(store.read_manifest()) == _NON_TERMINAL:
                     continue
-                shutil.rmtree(child)
+                staged = child.with_name(f".pruning-{os.getpid()}-{child.name}")
+                child.rename(staged)
+                try:
+                    shutil.rmtree(staged)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        staged.rename(child)
+                    continue
         except RunLockedError, RunGoneError, OSError, ValueError:
             continue
         removed.append(manifest.run_id)
@@ -260,9 +268,10 @@ class RunStore:
         lock file is intentionally left in place to avoid the flock-unlink inode race;
         `prune_runs` removes it with the run directory. Errors raised inside the `with` body
         propagate unchanged."""
+        lock_path = self.dir / ".lock"
         with contextlib.ExitStack() as stack:
             try:
-                fh = stack.enter_context((self.dir / ".lock").open("a+"))
+                fh = stack.enter_context(lock_path.open("a+"))
             except FileNotFoundError as exc:
                 raise RunGoneError(f"run '{self.run_id}' disappeared") from exc
             try:
@@ -272,6 +281,15 @@ class RunStore:
                     f"run '{self.run_id}' is already being modified by another process"
                 ) from exc
             stack.callback(fcntl.flock, fh.fileno(), fcntl.LOCK_UN)
+            # Confirm the locked fd still corresponds to `self.dir / ".lock"`: if `prune_runs`
+            # renamed/removed the run directory between `open()` and `flock()`, fail as gone.
+            try:
+                st_path = os.stat(lock_path)
+                st_fd = os.fstat(fh.fileno())
+            except FileNotFoundError as exc:
+                raise RunGoneError(f"run '{self.run_id}' disappeared") from exc
+            if (st_path.st_dev, st_path.st_ino) != (st_fd.st_dev, st_fd.st_ino):
+                raise RunGoneError(f"run '{self.run_id}' disappeared")
             yield
 
     def write_manifest(self, manifest: RunManifest) -> None:

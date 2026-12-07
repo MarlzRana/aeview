@@ -1815,3 +1815,25 @@ def test_resume_repairs_interrupted_completed_non_post_comments_run(
     assert not log.exists()
     repaired = store.read_manifest()
     assert repaired.overall == "done" and repaired.finished_at is not None
+
+
+def test_post_comments_cmd_repairs_reconciled_interrupted_run(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch
+):
+    # If a previous `post-comments` crashed and `reconcile_interrupted` marked the completed run
+    # `interrupted`, retrying `post-comments --force` must restore `overall` to `done` with a
+    # `finished_at` timestamp (not write `interrupted` back).
+    from aeview.schema import PrPost
+
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    m = store.read_manifest()
+    m.overall = "interrupted"
+    m.finished_at = None
+    m.pr_post = PrPost(review_attempted=True)
+    store.write_manifest(m)
+
+    res = CliRunner().invoke(app, ["post-comments", store.run_id, "--force"])
+    assert res.exit_code == 0
+    repaired = store.read_manifest()
+    assert repaired.overall == "done" and repaired.finished_at is not None
+    assert repaired.pr_post is not None and repaired.pr_post.review_url

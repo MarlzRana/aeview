@@ -1296,7 +1296,7 @@ def _claim_and_post(
             ):
                 pr_post.progress_comment_id = None
         finally:
-            if prev_overall == "running":
+            if prev_overall not in ("done", "failed"):
                 _mark_terminal(store, manifest, report)
             else:
                 manifest.overall = prev_overall

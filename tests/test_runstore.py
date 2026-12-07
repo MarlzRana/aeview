@@ -137,3 +137,51 @@ def test_prune_runs_skips_locked_run_and_prunes_once_unlocked(aeview_home):
         assert store.dir.exists()
     assert prune_runs(retention) == [store.run_id]
     assert not store.dir.exists()
+
+
+def test_run_store_lock_rejects_unlinked_or_replaced_lock_inode(aeview_home, monkeypatch):
+    # If `prune_runs` renames the run dir between `open()` and `flock()`, the post-flock inode
+    # check must raise RunGoneError instead of locking a stale inode.
+    import fcntl as fcntl_mod
+
+    store = RunStore.create(new_run_id())
+    staged = store.dir.with_name(f".pruning-test-{store.run_id}")
+    real_flock = fcntl_mod.flock
+
+    def rename_during_flock(fd, op):
+        if op & fcntl_mod.LOCK_EX and store.dir.exists():
+            store.dir.rename(staged)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr("aeview.runstore.fcntl.flock", rename_during_flock)
+    with pytest.raises(RunGoneError), store.lock():
+        pass
+    assert not store.dir.exists()
+    shutil.rmtree(staged)
+
+
+def test_prune_runs_renames_dir_before_rmtree(aeview_home, monkeypatch):
+    # While `shutil.rmtree` runs, the original run dir path must already be gone (staged under a
+    # dot-prefixed name), so a concurrent `store.lock()` immediately sees RunGoneError.
+    store = RunStore.create(new_run_id())
+    store.write_manifest(
+        RunManifest(
+            run_id=store.run_id,
+            created_at="2020-01-01T00:00:00.000000Z",
+            overall="done",
+            invocation=Invocation(reviewers=["default"], scope=ScopeSpec(type="pr")),
+            roster=[],
+        )
+    )
+    real_rmtree = shutil.rmtree
+    seen_gone: list[bool] = []
+
+    def spy_rmtree(path):
+        seen_gone.append(not store.dir.exists() and path.name.startswith(".pruning-"))
+        with pytest.raises(RunGoneError), store.lock():
+            pass
+        return real_rmtree(path)
+
+    monkeypatch.setattr("aeview.runstore.shutil.rmtree", spy_rmtree)
+    assert prune_runs(Retention(keep_last=0, ttl_days=1)) == [store.run_id]
+    assert seen_gone == [True]
