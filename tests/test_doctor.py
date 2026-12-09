@@ -214,6 +214,7 @@ def test_doctor_antigravity_present_warns_and_respects_override(tmp_path, monkey
     assert check.status == "warn"
     assert "/opt/agy" in check.detail
     assert "/opt/agy" in checked
+    assert "srt" in checked
 
 
 def test_doctor_antigravity_missing_binary_fails(tmp_path, monkeypatch):
@@ -226,6 +227,20 @@ def test_doctor_antigravity_missing_binary_fails(tmp_path, monkeypatch):
     report = doctor.run_doctor(tmp_path, _settings(dedup_harness="antigravity"))
     assert not report.ok
     assert _check(report, "harness:antigravity").status == "fail"
+
+
+def test_doctor_antigravity_missing_srt_fails(tmp_path, monkeypatch):
+    from aeview.harness import antigravity
+
+    make_reviewer(tmp_path, "ag", harnesses=[{"harness": "antigravity", "model": "gemini-4-neon"}])
+    monkeypatch.setattr(antigravity, "which", lambda b: None if b == "srt" else f"/usr/bin/{b}")
+    monkeypatch.setattr(doctor, "which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr(doctor, "run_sync", _run_sync_rc(0))
+    report = doctor.run_doctor(tmp_path, _settings(dedup_harness="antigravity"))
+    assert not report.ok
+    check = _check(report, "harness:antigravity")
+    assert check.status == "fail"
+    assert "srt" in check.detail
 
 
 def test_doctor_passes_binary_override_to_the_adapter(tmp_path, monkeypatch):

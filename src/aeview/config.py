@@ -67,22 +67,31 @@ class HarnessInstance(BaseModel):
         return self.instance_id
 
 
-class PiHarnessSettings(BaseModel):
+class SandboxDomainSettings(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
-    # SRT network allowlist overlays for the pi adapter. Resolution lives on the adapter
-    # (`resolve_allowed_domains`): a set `only` list *replaces* the built-in hosts (and extra is
-    # ignored); otherwise extra is unioned onto the built-in list. Empty `only: []` is valid and
-    # means no network — reviews then fail closed.
+    # SRT network allowlist overlays shared by SRT-wrapped CLI adapters (antigravity, pi).
+    # Resolution lives on each adapter (`resolve_allowed_domains`): a set `only` list *replaces*
+    # the built-in hosts (and extra is ignored); otherwise extra is unioned onto the built-in
+    # list. Empty `only: []` is valid and means no network — reviews then fail closed.
     extra_sandbox_allowed_domains: list[str] = Field(default_factory=list)
     only_sandbox_allowed_domains: list[str] | None = None
 
 
+class AntigravityHarnessSettings(SandboxDomainSettings):
+    pass
+
+
+class PiHarnessSettings(SandboxDomainSettings):
+    pass
+
+
 class HarnessSettings(BaseModel):
     # extra="ignore" so a forward-looking `claude`/`codex`/`copilot` key (the follow-up migration)
-    # doesn't break this increment. PiHarnessSettings itself stays extra="forbid".
+    # doesn't break this increment. Per-harness models themselves stay extra="forbid".
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
 
+    antigravity: AntigravityHarnessSettings = Field(default_factory=AntigravityHarnessSettings)
     pi: PiHarnessSettings = Field(default_factory=PiHarnessSettings)
 
 
@@ -115,8 +124,8 @@ class Settings(BaseModel):
     # codex/copilot argv[0]). `antigravity` and `pi` are PATH-gated (no bundle); an entry here is
     # their argv[0]. Absent/empty → SDK default / `which("agy" | "pi")`.
     override_harness_binaries: dict[str, str] = Field(default_factory=dict)
-    # Per-harness knobs that don't belong on the shared Settings surface. Only `pi` is populated
-    # this increment; claude/codex/copilot migrate here later.
+    # Per-harness knobs that don't belong on the shared Settings surface. `antigravity` and `pi`
+    # live here; claude/codex/copilot migrate here later.
     harness_settings: HarnessSettings = Field(default_factory=HarnessSettings)
 
 

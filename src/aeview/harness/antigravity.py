@@ -1,27 +1,31 @@
-"""antigravity adapter: validated structured output + read-only permissions via the agy CLI.
+"""antigravity adapter: validated structured output + SRT sandbox via the agy CLI.
 
 Runs Antigravity through its headless stream-JSON CLI (`agy --input-format stream-json
---output-format stream-json --json-schema <path>`), passing the prompt as a single NDJSON user
-event on stdin so large inline diffs never hit OS argv limits. `agy` validates and reprompts
-against the JSON Schema and emits `structured_output` on the terminal `result` event
-(`schema_support="validated"`).
+--output-format stream-json --json-schema <path>`), wrapped in Anthropic Sandbox Runtime (`srt`)
+so the whole process tree is read-anywhere / write-nowhere at the OS level while read-only shell
+commands (`rg`, `grep`, `find`, `ls`, `git diff/log/show/status`) stay available for full review
+context. The prompt is fed as a single NDJSON user event on stdin so large inline diffs never hit
+OS argv limits. `agy` validates and reprompts against the JSON Schema and emits `structured_output`
+on the terminal `result` event (`schema_support="validated"`).
 
-Read-only is enforced by session-only `--settings` JSON (never saved), live-verified against
-`agy 1.5.20`:
-- `toolPermission: "request-review"` auto-denies any unapproved prompt in headless mode;
-- `allowNonWorkspaceAccess: true` preserves aeview's read-anywhere contract (references beside
-  REVIEWER.md and frozen diffs under `~/.aeview/runs/`);
-- `enableTerminalSandbox: true` as defense-in-depth;
-- `permissions.deny` blocks `write_file(*)` / `write_file(/)` (blocking file creation and edits
-  such as `write_to_file` and `edit_file` inside and outside cwd), `command(*)` (agy's terminal
-  sandbox allows workspace writes, so shell execution is denied — matching Copilot's policy),
-  `read_url(*)`, `execute_url(*)`, `mcp(*)`, and `unsandboxed(*)`. Deny rules take highest
-  precedence over any user `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
+Read-only enforcement layers (live-verified against `agy 1.5.20` + `srt`):
+- Outer `srt` OS sandbox wraps the entire `agy` process tree with `allowPty: true` (for
+  `run_command` PTY allocation), `allowLocalBinding: true` (`agy` binds `127.0.0.1:0`),
+  `allowAllUnixSockets: true`, a network domain allowlist (`harnessSettings.antigravity`), and
+  writes permitted only under `~/.gemini/antigravity-cli/` (for conversation state and
+  `bin/agentapi`, with `settings.json`, `antigravity-oauth-token`, `builtin/`, and `plugins/`
+  denied) plus this review's `agy-tmp/` dir. Writes anywhere in the repo are blocked by the OS.
+- Inner `agy --settings` JSON (session-only, never saved) sets `toolPermission: "always-proceed"`
+  (so read-only shell commands run headlessly inside `srt`), `allowNonWorkspaceAccess: true`,
+  `enableTerminalSandbox: false` (`srt` already wraps the tree), and `permissions.deny` blocking
+  `write_file(*)`, `write_file(/)`, `read_url(*)`, `execute_url(*)`, and `mcp(*)` as
+  defense-in-depth.
 - `--disable-slash-commands` prevents prompt text from triggering slash-command/skill expansion.
 
-`agy` is PATH-gated (not bundled). `settings.overrideHarnessBinaries["antigravity"]` is argv[0];
-absent/empty falls back to `which("agy")`. Each invocation's saved conversation is best-effort
-deleted via `agy conversations clean --yes -- <id>` in `finally` so reviews don't leak disk state.
+`agy` and `srt` are PATH-gated (not bundled). `settings.overrideHarnessBinaries["antigravity"]` is
+argv[0] for `agy`; absent/empty falls back to `which("agy")`; `srt` is always `which("srt")`.
+Each invocation's saved conversation is best-effort deleted via `agy conversations clean --yes --
+<id>` in `finally` so reviews don't leak disk state.
 """
 
 from __future__ import annotations
@@ -31,12 +35,14 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import which
 
+from ..config import AntigravityHarnessSettings, load_settings
 from ..process import run_sync
 from ..schema import Usage
 from .base import (
@@ -56,23 +62,36 @@ from .subproc import communicate_jsonl, kill_group
 # Valid `--effort` levels accepted by the `agy` CLI; "default"/None leaves the flag unset.
 _EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
-# Session-only settings passed via `--settings` (never persisted to settings.json).
-# Deny rules outrank any allow rule in the user's own ~/.gemini/antigravity-cli/settings.json:
-# read anywhere (allowNonWorkspaceAccess=true), write nowhere, no shell, no network, no MCP.
+# Built-in Google/Antigravity API hosts hit by `agy`. Custom proxies / endpoints go in
+# harnessSettings.antigravity.extraSandboxAllowedDomains (or a full replacement via only…).
+BUILTIN_ALLOWED_DOMAINS: tuple[str, ...] = (
+    "googleapis.com",
+    "*.googleapis.com",
+    "google.com",
+    "*.google.com",
+)
+
+_SRT_BIN = "srt"
+# macOS Seatbelt blocks Go's trustd Mach IPC (`x509: OSStatus -26276`) unless SSL_CERT_FILE
+# points crypto/x509 at the system CA bundle directly.
+_SYSTEM_SSL_CERT_FILE = Path("/etc/ssl/cert.pem")
+
+# Session-only settings passed via `agy --settings` (never persisted to settings.json).
+# Outer `srt` enforces OS-level write-nowhere across the repo and network domain allowlisting, so
+# `toolPermission: "always-proceed"` safely permits read-only `run_command` (rg/git/ls) while
+# deny rules block file-write, URL, and MCP tools as defense-in-depth.
 _READ_ONLY_SETTINGS = json.dumps(
     {
-        "toolPermission": "request-review",
+        "toolPermission": "always-proceed",
         "allowNonWorkspaceAccess": True,
-        "enableTerminalSandbox": True,
+        "enableTerminalSandbox": False,
         "permissions": {
             "deny": [
                 "write_file(*)",
                 "write_file(/)",
-                "command(*)",
                 "read_url(*)",
                 "execute_url(*)",
                 "mcp(*)",
-                "unsandboxed(*)",
             ]
         },
     }
@@ -84,17 +103,28 @@ _CLEANUP_TIMEOUT = 10.0
 # Single-token allowlist for conversation IDs passed to `agy conversations clean --yes -- <id>`.
 _VALID_CONV_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
-# Appended to the stdin prompt at runtime (frozen prompt.md stays harness-agnostic).
-# Shared READ_ONLY_GUARD mentions rg and read-only git, which agy denies via command(*);
-# agy also exposes no standalone grep/find/list_dir tool, so tell the model up front.
-_HARNESS_TOOL_NOTE = (
-    "\n\n## Antigravity harness tool limits\n\n"
-    "In this session, `run_command` (shell, `rg`, `git`, `ls`) is disabled by policy, and no "
-    "search or directory-listing tool is available. `read_file` only opens exact file paths "
-    "(not directories). Do not call `run_command` or guess unverified file paths; use "
-    "`read_file` only on paths supplied in this prompt (including any frozen diff file or "
-    "reviewer resource references), in the diff, in imports, or in files you have already read."
-)
+
+def resolve_allowed_domains(settings: AntigravityHarnessSettings) -> list[str]:
+    """`only` replaces the built-in list (and extra is ignored); otherwise extra unions on."""
+    if settings.only_sandbox_allowed_domains is not None:
+        return list(settings.only_sandbox_allowed_domains)
+    seen = set(BUILTIN_ALLOWED_DOMAINS)
+    out = list(BUILTIN_ALLOWED_DOMAINS)
+    for host in settings.extra_sandbox_allowed_domains:
+        if host not in seen:
+            seen.add(host)
+            out.append(host)
+    return out
+
+
+def review_dirs(log_path: Path) -> tuple[Path, Path]:
+    """Derive this review's per-invocation temp dir and SRT settings path from `log_path`.
+
+    Fan-out / dedup pass `review.log` or `dedup.log` under the instance dir; keeping `agy-tmp/`
+    and `srt-settings.json` as siblings prevents concurrent reviews from colliding.
+    """
+    review_dir = log_path.parent
+    return review_dir / "agy-tmp", review_dir / "srt-settings.json"
 
 
 @dataclass(slots=True)
@@ -141,7 +171,7 @@ class AntigravityAdapter:
         timeout: float | None = None,
         validate: Callable[[dict], object] | None = None,
     ) -> StructuredOutput:
-        """Invoke `agy` read-only under an arbitrary JSON Schema.
+        """Invoke `agy` inside `srt` under an arbitrary JSON Schema.
 
         `validate` (optional) is a deep schema check used by `run` (via `run_review`) inside the
         event-log scope so an off-schema `structured_output` fails fast and logs a terminal error;
@@ -149,17 +179,20 @@ class AntigravityAdapter:
         """
         effort = self._resolve_effort(thinking)
         agy_bin = self._resolve_binary()
+        srt_bin = self._resolve_srt()
+        tmp_dir, settings_path = review_dirs(log_path)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        resolved_tmp = tmp_dir.resolve()
         writer = EventLogWriter(log_path, harness=self.name, model=model)
         state = _StreamState()
         try:
+            self._write_srt_settings(settings_path, resolved_tmp)
             with _schema_file(schema) as schema_path:
-                argv = self._argv(agy_bin, schema_path, model, effort)
-                payload = (
-                    json.dumps(
-                        {"event": "user", "message": {"content": prompt + _HARNESS_TOOL_NOTE}}
-                    )
-                    + "\n"
+                argv = self._argv(
+                    srt_bin, settings_path, agy_bin, schema_path, resolved_tmp, model, effort
                 )
+                payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
                 async with asyncio.timeout(timeout):
                     returncode, stderr_text = await communicate_jsonl(
                         argv,
@@ -214,12 +247,30 @@ class AntigravityAdapter:
 
     def _argv(
         self,
+        srt_bin: str,
+        settings_path: Path,
         agy_bin: str,
         schema_path: Path,
+        tmp_dir: Path,
         model: str,
         effort: str | None,
     ) -> list[str]:
+        # Set TMPDIR/TMP/TEMP on the inner `env` argv rather than srt's outer env (srt's mux
+        # Unix socket hits EINVAL under deep paths on macOS sandbox-exec).
+        env_args = [
+            f"TMPDIR={tmp_dir}",
+            f"TMP={tmp_dir}",
+            f"TEMP={tmp_dir}",
+        ]
+        if not os.environ.get("SSL_CERT_FILE") and _SYSTEM_SSL_CERT_FILE.is_file():
+            env_args.append(f"SSL_CERT_FILE={_SYSTEM_SSL_CERT_FILE}")
         argv = [
+            srt_bin,
+            "--settings",
+            str(settings_path),
+            "--",
+            "env",
+            *env_args,
             agy_bin,
             "--model",
             model,
@@ -236,6 +287,37 @@ class AntigravityAdapter:
         if effort is not None:
             argv.extend(["--effort", effort])
         return argv
+
+    def _write_srt_settings(self, path: Path, tmp_dir: Path) -> None:
+        agy_settings = load_settings().harness_settings.antigravity
+        agy_home = (Path.home() / ".gemini" / "antigravity-cli").resolve()
+        # Allow writes only under agy's state dir and this review's scratch dir; block agy's own
+        # config, OAuth token, builtin skills, and plugins. Do NOT deny `bin/`: agy writes
+        # `~/.gemini/antigravity-cli/bin/agentapi` when executing shell commands.
+        payload = {
+            "allowPty": True,
+            "network": {
+                "allowedDomains": resolve_allowed_domains(agy_settings),
+                "deniedDomains": [],
+                "allowLocalBinding": True,
+                "allowAllUnixSockets": True,
+            },
+            "filesystem": {
+                "denyRead": [],
+                "allowRead": [],
+                "allowWrite": [
+                    str(agy_home) + "/",
+                    str(tmp_dir) + "/",
+                ],
+                "denyWrite": [
+                    str(agy_home / "settings.json"),
+                    str(agy_home / "antigravity-oauth-token"),
+                    str(agy_home / "builtin") + "/",
+                    str(agy_home / "plugins") + "/",
+                ],
+            },
+        }
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     def _interpret(
         self, result: dict | None, returncode: int, stderr_text: str
@@ -270,11 +352,15 @@ class AntigravityAdapter:
         return StructuredOutput(payload=payload, usage=_usage_from_result(result), raw=raw)
 
     def preflight(self) -> Preflight:
-        # PATH-gated binary; agy has no offline no-cost auth-status subcommand (`agy models` hits
-        # the network), so verify the binary runs `--version` and warn — matching pi/copilot.
+        # Both binaries are PATH-gated. agy has no offline no-cost auth-status subcommand (`agy
+        # models` hits the network), so verify `agy --version` and warn — matching pi/copilot.
         agy_bin = which(self.binary)
         if agy_bin is None:
             return Preflight("fail", f"{self.binary} not found on PATH")
+        if which(_SRT_BIN) is None:
+            return Preflight(
+                "fail", "srt not found on PATH (install @anthropic-ai/sandbox-runtime)"
+            )
         probe = run_sync([agy_bin, "--version"], timeout=AUTH_PROBE_TIMEOUT)
         if probe.returncode != 0:
             return Preflight("warn", f"antigravity present ({agy_bin}); could not run --version")
@@ -284,6 +370,14 @@ class AntigravityAdapter:
         resolved = which(self.binary)
         if resolved is None:
             raise AdapterError(f"antigravity binary not found: {self.binary}", transient=False)
+        return resolved
+
+    def _resolve_srt(self) -> str:
+        resolved = which(_SRT_BIN)
+        if resolved is None:
+            raise AdapterError(
+                "srt not found on PATH (install @anthropic-ai/sandbox-runtime)", transient=False
+            )
         return resolved
 
     def _resolve_effort(self, thinking: str | None) -> str | None:

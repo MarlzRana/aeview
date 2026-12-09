@@ -8,15 +8,19 @@ from pathlib import Path
 
 import pytest
 
-from aeview.bundle import Bundle
+from aeview.config import AntigravityHarnessSettings, Settings
 from aeview.harness import antigravity as agy_mod
 from aeview.harness import get_adapter, subproc
-from aeview.harness.antigravity import AntigravityAdapter, _cleanup_conversation
+from aeview.harness.antigravity import (
+    BUILTIN_ALLOWED_DOMAINS,
+    AntigravityAdapter,
+    _cleanup_conversation,
+    resolve_allowed_domains,
+    review_dirs,
+)
 from aeview.harness.base import AUTH_PROBE_TIMEOUT, AdapterError
 from aeview.process import TIMED_OUT, ProcResult
-from aeview.prompt import compose_prompt
-from aeview.resolve import Reviewer
-from aeview.schema import ScopeSpec, duplicate_groups_json_schema
+from aeview.schema import duplicate_groups_json_schema
 from conftest import FakeByteStream, FakeProc, FakeSink
 
 _REVIEW = {"verdict": "approve", "summary": "ok", "findings": [], "next_steps": []}
@@ -79,8 +83,9 @@ def _ok_proc(
 
 
 @pytest.fixture
-def spawn(monkeypatch):
+def spawn(aeview_home, monkeypatch):
     """Replace create_subprocess_exec with a queue of canned processes; capture calls + schemas."""
+    del aeview_home
     calls: list[dict] = []
     queue: list[FakeProc] = []
 
@@ -91,7 +96,19 @@ def spawn(monkeypatch):
             schema_file = Path(argv_list[argv_list.index("--json-schema") + 1])
             if schema_file.exists():
                 schema_snapshot = json.loads(schema_file.read_text(encoding="utf-8"))
-        calls.append({"argv": argv_list, "kwargs": kwargs, "schema": schema_snapshot})
+        srt_settings_snapshot = None
+        if argv_list and argv_list[0].endswith("srt") and "--settings" in argv_list:
+            srt_file = Path(argv_list[argv_list.index("--settings") + 1])
+            if srt_file.exists():
+                srt_settings_snapshot = json.loads(srt_file.read_text(encoding="utf-8"))
+        calls.append(
+            {
+                "argv": argv_list,
+                "kwargs": kwargs,
+                "schema": schema_snapshot,
+                "srt_settings": srt_settings_snapshot,
+            }
+        )
         if queue:
             return queue.pop(0)
         # Default clean exit for trailing `agy conversations clean` calls when unqueued.
@@ -137,89 +154,165 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
 
     run_call = calls[0]
     argv = run_call["argv"]
-    assert argv[0] == "/bin/agy"
-    assert argv[argv.index("--model") + 1] == "gemini-4-neon"
-    assert argv[argv.index("--input-format") + 1] == "stream-json"
-    assert argv[argv.index("--output-format") + 1] == "stream-json"
-    assert argv[argv.index("--effort") + 1] == "high"
-    assert "--disable-slash-commands" in argv
+    tmp_dir, srt_settings_path = review_dirs(log)
+    resolved_tmp = tmp_dir.resolve()
+    assert argv[:5] == ["/bin/srt", "--settings", str(srt_settings_path), "--", "env"]
+    agy_idx = argv.index("/bin/agy")
+    env_assignments = argv[5:agy_idx]
+    assert f"TMPDIR={resolved_tmp}" in env_assignments
+    assert f"TMP={resolved_tmp}" in env_assignments
+    assert f"TEMP={resolved_tmp}" in env_assignments
+
+    agy_argv = argv[agy_idx:]
+    assert agy_argv[0] == "/bin/agy"
+    assert agy_argv[agy_argv.index("--model") + 1] == "gemini-4-neon"
+    assert agy_argv[agy_argv.index("--input-format") + 1] == "stream-json"
+    assert agy_argv[agy_argv.index("--output-format") + 1] == "stream-json"
+    assert agy_argv[agy_argv.index("--effort") + 1] == "high"
+    assert "--disable-slash-commands" in agy_argv
     assert run_call["kwargs"]["cwd"] == str(tmp_path)
     assert run_call["kwargs"]["env"] is None
     assert run_call["kwargs"]["start_new_session"] is True
 
-    # Read-anywhere / write-nowhere session settings.
-    settings = json.loads(argv[argv.index("--settings") + 1])
-    assert settings["toolPermission"] == "request-review"
+    # Outer SRT sandbox settings: PTY + local binding + Google API domains + scoped write holes.
+    srt = run_call["srt_settings"]
+    assert srt["allowPty"] is True
+    assert srt["network"] == {
+        "allowedDomains": list(BUILTIN_ALLOWED_DOMAINS),
+        "deniedDomains": [],
+        "allowLocalBinding": True,
+        "allowAllUnixSockets": True,
+    }
+    agy_home = (Path.home() / ".gemini" / "antigravity-cli").resolve()
+    assert srt["filesystem"]["denyRead"] == []
+    assert srt["filesystem"]["allowRead"] == []
+    assert srt["filesystem"]["allowWrite"] == [f"{agy_home}/", f"{resolved_tmp}/"]
+    assert srt["filesystem"]["denyWrite"] == [
+        str(agy_home / "settings.json"),
+        str(agy_home / "antigravity-oauth-token"),
+        f"{agy_home / 'builtin'}/",
+        f"{agy_home / 'plugins'}/",
+    ]
+    assert f"{agy_home / 'bin'}/" not in srt["filesystem"]["denyWrite"]
+
+    # Inner agy session settings: allow read-only shell inside srt; deny writes/URLs/MCP.
+    settings = json.loads(agy_argv[agy_argv.index("--settings") + 1])
+    assert settings["toolPermission"] == "always-proceed"
     assert settings["allowNonWorkspaceAccess"] is True
-    assert settings["enableTerminalSandbox"] is True
+    assert settings["enableTerminalSandbox"] is False
     deny = set(settings["permissions"]["deny"])
-    assert {
+    assert deny == {
         "write_file(*)",
         "write_file(/)",
-        "command(*)",
         "read_url(*)",
         "execute_url(*)",
         "mcp(*)",
-        "unsandboxed(*)",
-    } <= deny
+    }
 
     # Schema file was present during invocation and deleted afterwards.
     assert "verdict" in run_call["schema"]["properties"]
-    schema_path = Path(argv[argv.index("--json-schema") + 1])
+    schema_path = Path(agy_argv[agy_argv.index("--json-schema") + 1])
     assert not schema_path.exists()
 
-    # Prompt sent as a single NDJSON line with special JSON characters properly escaped,
-    # followed by the antigravity tool-limits note so the model skips denied shell calls.
+    # Prompt sent verbatim as a single NDJSON line with special JSON characters properly escaped.
     raw_stdin = proc.stdin.written.decode("utf-8")
     assert raw_stdin.endswith("\n")
     assert raw_stdin.count("\n") == 1
-    sent = json.loads(raw_stdin)
-    assert sent == {"event": "user", "message": {"content": prompt + agy_mod._HARNESS_TOOL_NOTE}}
-    content = sent["message"]["content"]
-    assert "`run_command`" in content
-    assert "`read_file`" in content
+    assert json.loads(raw_stdin) == {"event": "user", "message": {"content": prompt}}
     assert proc.stdin.closed is True
 
-    # Saved conversation was cleaned up after the run.
+    # Saved conversation was cleaned up after the run (directly via agy, outside srt).
     assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "conv-123"]
 
 
-async def test_self_collect_prompt_with_reviewer_reference_allows_prompt_supplied_paths(
-    spawn, tmp_path
+def test_resolve_allowed_domains_extra_and_only():
+    assert resolve_allowed_domains(AntigravityHarnessSettings()) == list(BUILTIN_ALLOWED_DOMAINS)
+    assert resolve_allowed_domains(
+        AntigravityHarnessSettings(
+            extra_sandbox_allowed_domains=["googleapis.com", "proxy.internal"]
+        )
+    ) == [*BUILTIN_ALLOWED_DOMAINS, "proxy.internal"]
+    assert resolve_allowed_domains(
+        AntigravityHarnessSettings(
+            extra_sandbox_allowed_domains=["ignored.internal"],
+            only_sandbox_allowed_domains=["only.internal"],
+        )
+    ) == ["only.internal"]
+    assert (
+        resolve_allowed_domains(AntigravityHarnessSettings(only_sandbox_allowed_domains=[])) == []
+    )
+
+
+async def test_srt_settings_reads_harness_settings_and_wipes_stale_tmp(
+    spawn, aeview_home, tmp_path
 ):
     _, queue = spawn
-    proc = _ok_proc()
-    queue.append(proc)
-
-    reviewer_dir = tmp_path / ".aeview" / "reviewers" / "security"
-    reviewer = Reviewer(
-        name="security",
-        description="d",
-        body="Check against `references/checklist.md` before reporting findings.",
-        source=reviewer_dir,
-        harnesses=[],
-        harness_source="fallback",
+    settings_file = aeview_home / "settings.json"
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    settings_file.write_text(
+        json.dumps(
+            {
+                "harnessSettings": {
+                    "antigravity": {"extraSandboxAllowedDomains": ["corp-gateway.internal"]}
+                }
+            }
+        ),
+        encoding="utf-8",
     )
-    bundle = Bundle(
-        mode="self-collect",
-        scope=ScopeSpec(type="branch", base="main"),
-        diff="diff --git a/app.py b/app.py\n+x\n",
-        summary=" app.py | 1 +\n",
-        inspect=["git diff main...HEAD"],
-        diff_bytes=300_000,
-    )
-    frozen_diff = tmp_path / "runs" / "r1" / "bundle" / "diff.patch"
-    composed = compose_prompt(reviewer, bundle, full_diff_path=frozen_diff)
+    log = tmp_path / "inst" / "review.log"
+    tmp_dir, srt_settings_path = review_dirs(log)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    stale = tmp_dir / "leftover.txt"
+    stale.write_text("stale", encoding="utf-8")
 
-    out = await AntigravityAdapter().run(composed, "gemini-4-neon", tmp_path, tmp_path / "log")
-    assert out.review.verdict == "approve"
-    content = json.loads(proc.stdin.written.decode("utf-8"))["message"]["content"]
-    assert str(reviewer_dir) in content
-    assert "references/checklist.md" in content
-    assert str(frozen_diff) in content
-    assert "paths supplied in this prompt" in content
-    assert "frozen diff file" in content
-    assert "reviewer resource references" in content
+    queue.append(_ok_proc())
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
+    assert not stale.exists()
+    srt = json.loads(srt_settings_path.read_text(encoding="utf-8"))
+    assert "corp-gateway.internal" in srt["network"]["allowedDomains"]
+
+
+async def test_ssl_cert_file_injected_only_when_unset_and_system_bundle_exists(
+    spawn, monkeypatch, tmp_path
+):
+    calls, queue = spawn
+    bundle = tmp_path / "cert.pem"
+    bundle.write_text("dummy", encoding="utf-8")
+    monkeypatch.setattr(agy_mod, "_SYSTEM_SSL_CERT_FILE", bundle)
+
+    # Unset SSL_CERT_FILE + existing bundle -> injected on inner env argv.
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    queue.append(_ok_proc())
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "r1" / "review.log")
+    assert f"SSL_CERT_FILE={bundle}" in calls[0]["argv"]
+
+    # Already set SSL_CERT_FILE -> not overridden.
+    monkeypatch.setenv("SSL_CERT_FILE", "/custom/ca.pem")
+    queue.append(_ok_proc())
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "r2" / "review.log")
+    assert not any(arg.startswith("SSL_CERT_FILE=") for arg in calls[2]["argv"])
+
+    # Unset SSL_CERT_FILE + missing bundle -> omitted.
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setattr(agy_mod, "_SYSTEM_SSL_CERT_FILE", tmp_path / "missing.pem")
+    queue.append(_ok_proc())
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "r3" / "review.log")
+    assert not any(arg.startswith("SSL_CERT_FILE=") for arg in calls[4]["argv"])
+
+
+def test_settings_parses_antigravity_harness_settings_camel_case():
+    s = Settings.model_validate(
+        {
+            "harnessSettings": {
+                "antigravity": {
+                    "extraSandboxAllowedDomains": ["a.internal"],
+                    "onlySandboxAllowedDomains": ["b.internal"],
+                }
+            }
+        }
+    )
+    assert s.harness_settings.antigravity.extra_sandbox_allowed_domains == ["a.internal"]
+    assert s.harness_settings.antigravity.only_sandbox_allowed_domains == ["b.internal"]
 
 
 async def test_stdin_is_fed_concurrently_with_stdout(spawn, tmp_path):
@@ -282,8 +375,9 @@ async def test_binary_override_used_for_run_and_cleanup(spawn, monkeypatch, tmp_
     monkeypatch.setattr("aeview.harness.antigravity.which", identity_which)
     queue.append(_ok_proc())
     await AntigravityAdapter("/opt/custom-agy").run("p", "gemini-4-neon", tmp_path, tmp_path / "l")
-    assert which_calls == ["/opt/custom-agy"]
-    assert calls[0]["argv"][0] == "/opt/custom-agy"
+    assert which_calls == ["/opt/custom-agy", "srt"]
+    assert calls[0]["argv"][0] == "srt"
+    assert "/opt/custom-agy" in calls[0]["argv"]
     assert calls[1]["argv"][0] == "/opt/custom-agy"
 
 
@@ -309,7 +403,21 @@ async def test_missing_binary_is_non_transient(monkeypatch, tmp_path):
     assert ei.value.transient is False
 
 
-async def test_spawn_file_not_found_error_reports_binary_not_found(monkeypatch, tmp_path):
+async def test_missing_srt_is_non_transient(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "aeview.harness.antigravity.which",
+        lambda name: None if name == "srt" else f"/bin/{name}",
+    )
+    with pytest.raises(AdapterError, match="srt not found") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert ei.value.transient is False
+
+
+async def test_spawn_file_not_found_error_reports_binary_not_found(
+    aeview_home, monkeypatch, tmp_path
+):
+    del aeview_home
+
     async def fail_exec(*_a, **_k):
         raise FileNotFoundError("vanished")
 
@@ -320,7 +428,9 @@ async def test_spawn_file_not_found_error_reports_binary_not_found(monkeypatch, 
     assert ei.value.transient is False
 
 
-async def test_spawn_os_error_is_non_transient(monkeypatch, tmp_path):
+async def test_spawn_os_error_is_non_transient(aeview_home, monkeypatch, tmp_path):
+    del aeview_home
+
     async def fail_exec(*_a, **_k):
         raise PermissionError("cannot execute")
 
@@ -331,7 +441,8 @@ async def test_spawn_os_error_is_non_transient(monkeypatch, tmp_path):
     assert ei.value.transient is False
 
 
-async def test_schema_file_mkstemp_oserror_is_normalized(monkeypatch, tmp_path):
+async def test_schema_file_mkstemp_oserror_is_normalized(aeview_home, monkeypatch, tmp_path):
+    del aeview_home
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
     monkeypatch.setattr(
         "aeview.harness.antigravity.tempfile.mkstemp",
@@ -342,7 +453,10 @@ async def test_schema_file_mkstemp_oserror_is_normalized(monkeypatch, tmp_path):
     assert ei.value.transient is False
 
 
-async def test_schema_file_dump_oserror_unlinks_tempfile_and_normalizes(monkeypatch, tmp_path):
+async def test_schema_file_dump_oserror_unlinks_tempfile_and_normalizes(
+    aeview_home, monkeypatch, tmp_path
+):
+    del aeview_home
     created: list[Path] = []
     real_mkstemp = tempfile.mkstemp
 
@@ -561,7 +675,8 @@ async def test_jsonl_reassembles_chunks_and_tolerates_non_json_lines(spawn, tmp_
 # --- timeout / cancellation / kill / cleanup ------------------------------------------
 
 
-async def test_timeout_fails_fast_and_cleans_up_conversation(monkeypatch, tmp_path):
+async def test_timeout_fails_fast_and_cleans_up_conversation(aeview_home, monkeypatch, tmp_path):
+    del aeview_home
     calls: list[list[str]] = []
     seen_signals: list[int] = []
     init_bytes = _jsonl(_init_event("conv-timeout"))
@@ -607,7 +722,10 @@ async def test_timeout_fails_fast_and_cleans_up_conversation(monkeypatch, tmp_pa
     assert lines[-1]["kind"] == "error"
 
 
-async def test_cancelled_error_propagates_signals_group_and_cleans_up(monkeypatch, tmp_path):
+async def test_cancelled_error_propagates_signals_group_and_cleans_up(
+    aeview_home, monkeypatch, tmp_path
+):
+    del aeview_home
     started = asyncio.Event()
     seen_signals: list[int] = []
     cleanup_calls: list[list[str]] = []
@@ -673,7 +791,8 @@ async def test_cleanup_ignores_invalid_ids_and_never_raises(monkeypatch):
     assert called is True
 
 
-async def test_cleanup_timeout_kills_hung_clean_subprocess(monkeypatch, tmp_path):
+async def test_cleanup_timeout_kills_hung_clean_subprocess(aeview_home, monkeypatch, tmp_path):
+    del aeview_home
     clean_kwargs: list[dict] = []
     clean_signals: list[int] = []
 
@@ -894,8 +1013,9 @@ async def test_missing_or_non_dict_usage_falls_back_to_zeroed_usage(spawn, tmp_p
 
 
 async def test_unexpected_exception_in_run_structured_is_normalized_and_logged(
-    monkeypatch, tmp_path
+    aeview_home, monkeypatch, tmp_path
 ):
+    del aeview_home
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
     log = tmp_path / "review.log"
     # Non-JSON-serializable schema triggers TypeError in json.dump inside _schema_file.
@@ -936,7 +1056,8 @@ async def test_invoke_cancels_sibling_pipe_tasks_when_one_raises(spawn, tmp_path
     assert stderr_cancelled is True
 
 
-async def test_writer_closed_before_conversation_cleanup(monkeypatch, tmp_path):
+async def test_writer_closed_before_conversation_cleanup(aeview_home, monkeypatch, tmp_path):
+    del aeview_home
     cleanup_started = asyncio.Event()
     writer_closed_at_cleanup: list[bool] = []
     orig_writer_cls = agy_mod.EventLogWriter
@@ -985,6 +1106,16 @@ def test_preflight_fails_when_agy_missing(monkeypatch):
     pf = AntigravityAdapter().preflight()
     assert pf.status == "fail"
     assert "agy" in pf.detail
+
+
+def test_preflight_fails_when_srt_missing(monkeypatch):
+    monkeypatch.setattr(
+        "aeview.harness.antigravity.which",
+        lambda name: None if name == "srt" else f"/bin/{name}",
+    )
+    pf = AntigravityAdapter().preflight()
+    assert pf.status == "fail"
+    assert "srt" in pf.detail
 
 
 def test_preflight_warns_when_present_and_version_ok(monkeypatch):
