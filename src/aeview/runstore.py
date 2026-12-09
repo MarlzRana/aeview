@@ -104,6 +104,63 @@ def latest_run_id() -> str | None:
     return runs[0][1].run_id if runs else None
 
 
+_PRUNING_PREFIX = ".pruning-"
+
+
+def _pruning_owner_pid(name: str) -> int | None:
+    """Parse `<pid>` from `.pruning-<pid>-<run-id>`, or None if malformed."""
+    rest = name.removeprefix(_PRUNING_PREFIX)
+    pid_str, sep, _ = rest.partition("-")
+    if not sep or not pid_str.isdigit():
+        return None
+    return int(pid_str)
+
+
+def _sweep_abandoned_pruning() -> None:
+    """Finish deleting `.pruning-<pid>-<run-id>` staging dirs left by an interrupted `prune_runs`.
+
+    Acquires a non-blocking flock on the existing `.lock` (without creating it) first so an
+    actively deleting process is never disturbed; if `.lock` was already unlinked mid-rmtree,
+    falls back to checking whether the creator pid is dead."""
+    root = runs_dir()
+    if not root.is_dir():
+        return
+    for child in root.iterdir():
+        if not child.is_dir() or not child.name.startswith(_PRUNING_PREFIX):
+            continue
+        lock_path = child / ".lock"
+        try:
+            fd = os.open(lock_path, os.O_RDWR)
+        except FileNotFoundError:
+            pid = _pruning_owner_pid(child.name)
+            if pid is not None and pid_alive(pid):
+                continue
+            with contextlib.suppress(OSError):
+                shutil.rmtree(child)
+            continue
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            try:
+                st_path = os.stat(lock_path)
+                st_fd = os.fstat(fd)
+            except FileNotFoundError:
+                continue
+            if (st_path.st_dev, st_path.st_ino) != (st_fd.st_dev, st_fd.st_ino):
+                continue
+            with contextlib.suppress(OSError):
+                shutil.rmtree(child)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def prune_runs(retention: Retention) -> list[str]:
     """Delete a terminal run only if it's BOTH outside the newest keepLast AND older than ttlDays;
     return the deleted ids. keepLast is a guaranteed floor — the newest keepLast terminal runs are
@@ -117,6 +174,7 @@ def prune_runs(retention: Retention) -> list[str]:
     counts terminal runs only, so a live run can't shrink the floor for real history. Best-effort:
     a deletion error is skipped rather than aborting the caller (this runs at the start of `run`).
     """
+    _sweep_abandoned_pruning()
     terminal = [(child, m) for child, m in _runs_newest_first() if m.overall != _NON_TERMINAL]
     protected = {child for child, _ in terminal[: retention.keep_last]}
     cutoff = datetime.now(UTC) - timedelta(days=retention.ttl_days)
@@ -134,7 +192,7 @@ def prune_runs(retention: Retention) -> list[str]:
             with store.lock():
                 if effective_overall(store.read_manifest()) == _NON_TERMINAL:
                     continue
-                staged = child.with_name(f".pruning-{os.getpid()}-{child.name}")
+                staged = child.with_name(f"{_PRUNING_PREFIX}{os.getpid()}-{child.name}")
                 child.rename(staged)
                 try:
                     shutil.rmtree(staged)

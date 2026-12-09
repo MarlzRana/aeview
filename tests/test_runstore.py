@@ -185,3 +185,88 @@ def test_prune_runs_renames_dir_before_rmtree(aeview_home, monkeypatch):
     monkeypatch.setattr("aeview.runstore.shutil.rmtree", spy_rmtree)
     assert prune_runs(Retention(keep_last=0, ttl_days=1)) == [store.run_id]
     assert seen_gone == [True]
+
+
+def test_iter_run_dirs_skips_dot_prefixed_dirs(aeview_home):
+    # Dot-prefixed directories (including `.pruning-*` staging dirs that still hold a valid
+    # `run.json`) must never surface as runs in list/latest queries, and non-pruning dot-dirs
+    # must be ignored by `prune_runs`.
+    from aeview.runstore import latest_run_id, list_manifests
+
+    real = RunStore.create(new_run_id())
+    real.write_manifest(
+        RunManifest(
+            run_id=real.run_id,
+            created_at="2026-01-01T00:00:00.000000Z",
+            overall="done",
+            invocation=Invocation(reviewers=["default"], scope=ScopeSpec(type="pr")),
+            roster=[],
+        )
+    )
+    hidden_run = RunStore.create(".hidden-run")
+    hidden_run.write_manifest(
+        RunManifest(
+            run_id=hidden_run.run_id,
+            created_at="2027-01-01T00:00:00.000000Z",
+            overall="done",
+            invocation=Invocation(reviewers=["default"], scope=ScopeSpec(type="pr")),
+            roster=[],
+        )
+    )
+    staged_run = RunStore.create(f".pruning-99999999-{new_run_id()}")
+    staged_run.write_manifest(
+        RunManifest(
+            run_id=staged_run.run_id,
+            created_at="2028-01-01T00:00:00.000000Z",
+            overall="done",
+            invocation=Invocation(reviewers=["default"], scope=ScopeSpec(type="pr")),
+            roster=[],
+        )
+    )
+
+    assert [m.run_id for m in list_manifests()] == [real.run_id]
+    assert latest_run_id() == real.run_id
+    assert prune_runs(Retention(keep_last=1, ttl_days=1)) == []
+    assert hidden_run.dir.exists()
+
+
+def test_prune_runs_recovers_abandoned_pruning_dirs(aeview_home):
+    # Staged `.pruning-<pid>-<run-id>` directories left behind after an interrupted prune must be
+    # recovered on the next `prune_runs` without exposing them as runs, while actively locked (or
+    # live-pid post-lock-unlink) staging directories are left untouched.
+    import fcntl as fcntl_mod
+    import os
+
+    from aeview.runstore import list_manifests
+
+    # 1. Abandoned staging dir with its `.lock` still present (killed after rename, before rmtree).
+    abandoned_with_lock = RunStore.create(f".pruning-99999999-{new_run_id()}")
+    (abandoned_with_lock.dir / ".lock").write_text("", encoding="utf-8")
+
+    # 2. Abandoned staging dir whose `.lock` was already unlinked by a now-dead pid.
+    abandoned_no_lock = RunStore.create(f".pruning-99999999-{new_run_id()}")
+
+    # 3. Active staging dir whose `.lock` is currently held by a live pruner -> must be skipped.
+    active_locked = RunStore.create(f".pruning-{os.getpid()}-{new_run_id()}")
+    active_lock_path = active_locked.dir / ".lock"
+    active_lock_path.write_text("", encoding="utf-8")
+
+    # 4. Active staging dir whose `.lock` was just unlinked by a live pid mid-rmtree -> skipped.
+    active_no_lock = RunStore.create(f".pruning-{os.getpid()}-{new_run_id()}")
+
+    with active_lock_path.open("r+") as fh:
+        fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+        try:
+            assert list_manifests() == []
+            assert prune_runs(Retention(keep_last=10, ttl_days=30)) == []
+            assert not abandoned_with_lock.dir.exists()
+            assert not abandoned_no_lock.dir.exists()
+            assert active_locked.dir.exists()
+            assert active_no_lock.dir.exists()
+        finally:
+            fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_UN)
+
+    # Once unlocked, the previously locked staging dir is recovered on the next prune.
+    assert prune_runs(Retention(keep_last=10, ttl_days=30)) == []
+    assert not active_locked.dir.exists()
+    assert active_no_lock.dir.exists()
