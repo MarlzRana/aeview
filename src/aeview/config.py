@@ -142,19 +142,32 @@ def load_settings() -> Settings:
     return Settings.model_validate(raw)
 
 
+def frontmatter_span(text: str) -> tuple[int, int] | None:
+    """Offsets [start, end) of exactly the frontmatter `split_frontmatter` returns (`text[end]` is
+    the newline before the closing `---`), or None when it would find none. The single definition
+    of where frontmatter is — install's text rewrites use it too, so what they strip is exactly
+    what the loader reads."""
+    if not text.startswith("---"):
+        return None
+    opening = text.find("---\n")
+    if opening == -1:
+        return None
+    start = opening + len("---\n")
+    end = text.find("\n---", start)
+    return None if end == -1 else (start, end)
+
+
 def split_frontmatter(text: str) -> tuple[str | None, str]:
     """Split leading `---\\n...\\n---` YAML frontmatter from the body.
 
     Returns (front, body). `front` is None when there's no opening `---` or no closing `---`
     — the body is then the full text unchanged. Callers decide whether a missing front is an
     error (reviewers) or fine (the dedup prompt). Keeps the `---` convention in one place."""
-    if not text.startswith("---"):
+    span = frontmatter_span(text)
+    if span is None:
         return None, text
-    _, _, rest = text.partition("---\n")
-    front, sep, body = rest.partition("\n---")
-    if not sep:
-        return None, text
-    return front, body.lstrip("\n")
+    start, end = span
+    return text[start:end], text[end + len("\n---") :].lstrip("\n")
 
 
 def load_dedup_prompt() -> str:

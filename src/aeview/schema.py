@@ -15,11 +15,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
+from urllib.parse import urlsplit
 
 from jsonschema.validators import validator_for
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Severity = Literal["critical", "high", "medium", "low"]
 Category = Literal["bug", "security", "regression", "test_gap", "maintainability"]
@@ -414,6 +415,119 @@ class RunManifest(BaseModel):
         if isinstance(inv, Mapping) and "post_comments" not in inv and target is not None:
             out["invocation"] = {**inv, "post_comments": True}
         return out
+
+
+# Names that can't be reviewers because they're CLI keywords. `all` is the bulk-sweep
+# keyword for --reviewers, so a reviewer named `all` would be unreachable by name.
+RESERVED_REVIEWER_NAMES: frozenset[str] = frozenset({"all"})
+# A reviewer name is also a directory name (`init`, `add`), so it's confined to a safe charset.
+# fullmatch (not match): re's `$` also matches before a trailing newline, so `match` would let
+# a name like "foo\n" through and create a newline-bearing reviewer dir.
+SAFE_REVIEWER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+LockSourceType = Literal["github", "git", "local"]
+# The transports `aeview add` accepts and records for a git source (never `ext::` and friends);
+# `sources.parse_source` and the lock validator share this one list.
+GIT_URL_PREFIXES = ("https://", "ssh://", "git@", "file://")
+
+
+def url_carries_secrets(url: str) -> bool:
+    """A URL with a password, an https username, or a query string — none of which may be recorded
+    in a lock (it's committed) or passed to git (its errors would echo them). `git@host:` and
+    `ssh://git@host` usernames are the normal SSH form."""
+    if url.startswith("git@"):
+        return "?" in url
+    parts = urlsplit(url)
+    return bool(
+        parts.password or parts.query or (parts.username and parts.scheme in ("http", "https"))
+    )
+
+
+def _check_reviewer_name(value: str) -> str:
+    if not SAFE_REVIEWER_NAME.fullmatch(value) or value in RESERVED_REVIEWER_NAMES:
+        raise ValueError(f"invalid reviewer name {value!r}")
+    return value
+
+
+def _unsafe_relpath(value: str) -> bool:
+    return value.startswith("/") or "\\" in value or ".." in PurePosixPath(value).parts
+
+
+class ReviewerLockEntry(BaseModel):
+    """Where one installed reviewer came from and what it hashed to on install. Timestamp-free so
+    two branches adding different reviewers produce non-overlapping keys that merge cleanly."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: str  # human-readable: owner/repo, the git URL, or the local path as given
+    source_type: LockSourceType
+    url: str  # credential-free clone URL; a local source's dir (scope-root-relative when inside)
+    ref: str | None = None  # None = the default branch
+    commit: str | None = None  # None for a local source
+    path: str  # the reviewer dir within the source, POSIX ("." = the source root)
+    source_name: str | None = None  # the upstream name, when installed under --rename
+    hash: str  # contenthash.hash_reviewer_dir of the installed dir
+
+    # A lock is usually committed, so every entry is untrusted input: these rules live on the type
+    # (not on one read path), so no entry that reaches a path join or git can violate them.
+    @field_validator("source_name")
+    @classmethod
+    def _safe_source_name(cls, value: str | None) -> str | None:
+        return None if value is None else _check_reviewer_name(value)
+
+    @field_validator("path")
+    @classmethod
+    def _contained_path(cls, value: str) -> str:
+        if _unsafe_relpath(value):
+            raise ValueError(f"unsafe path {value!r} (must be relative, inside the source)")
+        return value
+
+    @model_validator(mode="after")
+    def _source_consistent(self) -> ReviewerLockEntry:
+        if self.source_type == "local":
+            if self.commit is not None:
+                raise ValueError("a local source has no `commit`")
+            # A relative local url is scope-root-relative; `..` would reach the rest of the
+            # machine (an absolute path stays the explicit out-of-scope form).
+            if not self.url.startswith("/") and _unsafe_relpath(self.url):
+                raise ValueError(f"unsafe local url {self.url!r}")
+            return self
+        if self.commit is None:
+            raise ValueError("a git source needs a `commit`")
+        if not self.url.startswith(GIT_URL_PREFIXES):
+            raise ValueError(f"unsupported url {self.url!r}")
+        if url_carries_secrets(self.url):
+            raise ValueError("a lock url must not carry credentials or a query string")
+        return self
+
+
+class ReviewerTxn(BaseModel):
+    """The write-ahead record of one reviewer-dir swap (`.<name>.txn-<id>.json`), written before
+    the dir moves. Recovery compares the lock as written against `prior` and `intended` to decide
+    whether the swap committed — never guessing from content hashes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    prior: ReviewerLockEntry | None  # the lock entry before (None: not locked)
+    intended: ReviewerLockEntry | None  # the lock entry once committed (None: removed)
+    had_target: bool  # a dir was in place before the swap
+
+
+class ReviewerLock(BaseModel):
+    """`<scope>/.aeview/reviewers-lock.json` — one schema for the project and the global lock."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    reviewers: dict[str, ReviewerLockEntry] = Field(default_factory=dict)
+
+    @field_validator("reviewers")
+    @classmethod
+    def _safe_names(cls, value: dict[str, ReviewerLockEntry]) -> dict[str, ReviewerLockEntry]:
+        for name in value:
+            _check_reviewer_name(name)
+        return value
 
 
 def review_output_json_schema() -> dict:

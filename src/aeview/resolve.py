@@ -17,6 +17,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from jsonschema.exceptions import SchemaError
@@ -24,15 +25,12 @@ from jsonschema.validators import validator_for
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .config import HarnessInstance, Settings, ensure_seeded, split_frontmatter
-from .schema import CUSTOMIZABLE_SLOTS, RosterEntry
+from .schema import CUSTOMIZABLE_SLOTS, RESERVED_REVIEWER_NAMES, RosterEntry
 
 REVIEWER_FILE = "REVIEWER.md"
 DEDUP_PROMPT_FILE = "DEDUPLICATION.md"
 _AEVIEW_DIR = ".aeview"
 _REVIEWERS = "reviewers"
-# Names that can't be reviewers because they're CLI keywords. `all` is the bulk-sweep
-# keyword for --reviewers, so a reviewer named `all` would be unreachable by name.
-RESERVED_REVIEWER_NAMES = {"all"}
 
 # Bounds on a user-supplied custom-schema fragment. The reviewer is a trusted checked-in artifact,
 # but the fragment is fed to make_strict_schema (which recurses) and embedded in every harness
@@ -42,6 +40,10 @@ _MAX_FRAGMENT_DEPTH = 12
 # Cap the serialized fragment too: node-count alone doesn't bound a single huge scalar, and the
 # fragment is frozen (json.dumps) and embedded in every harness prompt.
 _MAX_FRAGMENT_BYTES = 10_000
+_MAX_FRAGMENT_FILE_BYTES = 256 * 1024
+
+
+HarnessSource = Literal["override-harnesses", "harnesses", "fallback"]
 
 
 class ResolveError(Exception):
@@ -67,31 +69,40 @@ class ReviewerFrontMatter(BaseModel):
     name: str = Field(min_length=1)
     description: str = ""
     harnesses: list[HarnessInstance] | None = None
+    # The installer's own harness choice. Wins over `harnesses:`, is excluded from an installed
+    # reviewer's integrity hash, and is stripped from an upstream source on install — so a
+    # publisher owns `harnesses:` and the person running the reviewer owns this. Kebab-case alias.
+    override_harnesses: list[HarnessInstance] | None = Field(
+        default=None, alias="override-harnesses"
+    )
     # Globs that opt this reviewer into auto mode: a bare `aeview run` activates it when a changed
     # file matches (consumed by activate.select_auto_reviewers). Validated here; kebab-case alias.
     auto_activate_paths: list[str] | None = Field(default=None, alias="auto-activate-paths")
     # Per-slot overrides of the finding output schema. Keys are a closed set (CUSTOMIZABLE_SLOTS);
     # each value is an inline JSON Schema object, a path to a `.json` schema file (relative to the
     # reviewer dir), or null to drop the slot. The skeleton is never customizable. Resolved (paths
-    # read, bounds checked) in `_load_reviewer`; kebab-case alias.
+    # read, bounds checked) in `load_reviewer`; kebab-case alias.
     custom_schemas: dict[str, object] | None = Field(default=None, alias="custom-schemas")
 
     @model_validator(mode="after")
     def _harnesses_present_means_nonempty(self) -> ReviewerFrontMatter:
         # One boundary check for the whole "harnesses present ⇒ non-empty" rule: a given key
         # (null or []) is almost always a mistake, so reject it; only an *omitted* key (absent
-        # from model_fields_set) selects the global fallback downstream.
-        if "harnesses" in self.model_fields_set and not self.harnesses:
-            raise ValueError(
-                "`harnesses:` is present but empty; list at least one harness "
-                "or remove the key to use the global fallback"
-            )
+        # from model_fields_set) falls through to the next source downstream.
+        for field_name, key, value in (
+            ("harnesses", "harnesses", self.harnesses),
+            ("override_harnesses", "override-harnesses", self.override_harnesses),
+        ):
+            if field_name in self.model_fields_set and not value:
+                raise ValueError(
+                    f"`{key}:` is present but empty; list at least one harness or remove the key"
+                )
         return self
 
     @model_validator(mode="after")
     def _custom_schemas_shape(self) -> ReviewerFrontMatter:
         # Shape-only here (keys ∈ the closed slot set; each value a mapping / path / null); the
-        # path read + fragment sanitize happen in _load_reviewer, which has the reviewer dir.
+        # path read + fragment sanitize happen in load_reviewer, which has the reviewer dir.
         if self.custom_schemas is None:
             return self
         unknown = sorted(set(self.custom_schemas) - set(CUSTOMIZABLE_SLOTS))
@@ -116,6 +127,7 @@ class Reviewer:
     body: str
     source: Path  # the reviewer directory the prompt was loaded from
     harnesses: list[HarnessRef]
+    harness_source: HarnessSource  # which key supplied `harnesses` (shown by `aeview reviewers`)
     # Resolved per-slot finding-schema overrides: slot -> JSON Schema fragment, or slot -> None to
     # drop it. Empty when the reviewer declares no `custom-schemas` (the built-in finding shape).
     custom_schemas: dict[str, dict | None] = field(default_factory=dict)
@@ -125,16 +137,19 @@ def parse_reviewer(path: Path) -> tuple[ReviewerFrontMatter, str]:
     """Parse a REVIEWER.md into its validated frontmatter + body."""
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        # Discovery passed is_file(), but the file can be unreadable at read time (mode 000, or
-        # removed in the gap). Normalize to ResolveError so the sweep + `reviewers` stay resilient.
+    except (OSError, UnicodeDecodeError) as exc:
+        # Discovery passed is_file(), but the file can be unreadable at read time (mode 000,
+        # removed in the gap, or not UTF-8). Normalize to ResolveError so the sweep + `reviewers`
+        # stay resilient.
         raise ResolveError(f"{path} could not be read: {exc}") from exc
-    front, body = split_frontmatter(text)
+    # CRLF -> LF, as the install hash and rewrites do: an editor or `core.autocrlf` must not make
+    # a reviewer that `aeview check` calls up-to-date fail to load here.
+    front, body = split_frontmatter(text.replace("\r\n", "\n"))
     if front is None:
         raise ResolveError(f"{path} is missing or has malformed YAML frontmatter")
     try:
         meta = yaml.safe_load(front)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:  # RecursionError: absurdly deep nesting
         # Normalize to ResolveError so --reviewers all leniency catches it uniformly.
         raise ResolveError(f"{path} has invalid YAML frontmatter: {exc}") from exc
     if meta is None:
@@ -216,7 +231,7 @@ def resolve_reviewer(name: str, cwd: Path, settings: Settings) -> Reviewer:
     for rung in candidate_rungs(cwd):
         reviewer_file = _reviewer_dir(rung, name) / REVIEWER_FILE
         if reviewer_file.is_file():
-            return _load_reviewer(reviewer_file.parent, name, settings)
+            return load_reviewer(reviewer_file.parent, name, settings)
     raise ResolveError(
         f"reviewer '{name}' not found "
         f"(no .aeview/reviewers/{name}/REVIEWER.md from {cwd} up to ~/.aeview)"
@@ -241,7 +256,9 @@ def discover_reviewer_sources(cwd: Path) -> list[DiscoveredReviewer]:
         if not parent.is_dir():
             continue
         for child in sorted(parent.iterdir()):
-            if not (child / REVIEWER_FILE).is_file():
+            # Dot-dirs are never reviewers (names can't start with "."): skipping them keeps an
+            # in-progress install's `.name.tmp-*` staging dir out of discovery.
+            if child.name.startswith(".") or not (child / REVIEWER_FILE).is_file():
                 continue
             existing = found.get(child.name)
             if existing is None:
@@ -256,7 +273,7 @@ def discover_reviewers(cwd: Path) -> list[str]:
     return [d.name for d in discover_reviewer_sources(cwd)]
 
 
-def _load_reviewer(reviewer_dir: Path, dir_name: str, settings: Settings) -> Reviewer:
+def load_reviewer(reviewer_dir: Path, dir_name: str, settings: Settings) -> Reviewer:
     front, body = parse_reviewer(reviewer_dir / REVIEWER_FILE)
     if front.name != dir_name:
         raise ResolveError(
@@ -267,12 +284,20 @@ def _load_reviewer(reviewer_dir: Path, dir_name: str, settings: Settings) -> Rev
         raise ResolveError(
             f"'{front.name}' is a reserved reviewer name (it's a --reviewers keyword)"
         )
+    harness_source: HarnessSource
+    if front.override_harnesses:
+        harness_source, chosen = "override-harnesses", front.override_harnesses
+    elif front.harnesses:
+        harness_source, chosen = "harnesses", front.harnesses
+    else:
+        harness_source, chosen = "fallback", None
     return Reviewer(
         name=front.name,
         description=front.description,
         body=body,
         source=reviewer_dir,
-        harnesses=_resolve_harnesses(front.harnesses, reviewer_dir, settings),
+        harnesses=_resolve_harnesses(chosen, reviewer_dir, settings),
+        harness_source=harness_source,
         custom_schemas=_resolve_custom_schemas(front.custom_schemas, reviewer_dir),
     )
 
@@ -330,8 +355,15 @@ def _load_fragment(value: object, reviewer_dir: Path, slot: str) -> dict:
             f"custom-schemas.{slot}: schema path '{value}' escapes the reviewer directory"
         )
     try:
+        # Stat before reading: discovery loads reviewers from untrusted sources, and the fragment
+        # bounds below only apply after a full read + parse.
+        if path.stat().st_size > _MAX_FRAGMENT_FILE_BYTES:
+            raise ResolveError(
+                f"custom-schemas.{slot}: schema file '{value}' exceeds {_MAX_FRAGMENT_FILE_BYTES} "
+                f"bytes"
+            )
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ResolveError(
             f"custom-schemas.{slot}: cannot read schema file '{value}': {exc}"
         ) from exc
@@ -383,12 +415,12 @@ def _sanitize_fragment(fragment: dict, slot: str) -> None:
 def _resolve_harnesses(
     harnesses: list[HarnessInstance] | None, reviewer_dir: Path, settings: Settings
 ) -> list[HarnessRef]:
-    # An omitted `harnesses:` key selects the global fallback; a present one is the reviewer's
-    # own choice (the frontmatter model already rejected a present-but-empty block).
+    # `override-harnesses:` > `harnesses:` > the global fallback. A present key is a deliberate
+    # choice (the frontmatter model already rejected a present-but-empty block).
     if harnesses is None:
         if not settings.fallback_reviewer_harnesses:
             raise ResolveError(
-                f"{reviewer_dir} has no harnesses: in its REVIEWER.md and "
+                f"{reviewer_dir} has no harnesses: or override-harnesses: in its REVIEWER.md and "
                 f"settings.fallbackReviewerHarnesses is empty"
             )
         return _assign_ids(settings.fallback_reviewer_harnesses)

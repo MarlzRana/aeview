@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,7 +37,10 @@ def run_sync(
     cwd: Path | None = None,
     timeout: float | None = None,
     input_text: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> ProcResult:
+    # `env` replaces the inherited environment (None inherits), so a caller can also *remove*
+    # variables — e.g. git's repo-local ones, which would otherwise redirect a child git.
     # input_text feeds the child on stdin (parallels run_async) — how `gh api ... --input -` takes a
     # JSON payload without an ARG_MAX-bound argv element. None leaves the child's stdin inherited.
     try:
@@ -48,6 +52,7 @@ def run_sync(
             check=False,
             timeout=timeout,
             input=input_text,
+            env=env,
         )
     except FileNotFoundError:
         # A missing binary/cwd must look like a failed command, not an uncaught exception,

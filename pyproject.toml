@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "aeview"
-version = "0.0.15"
+version = "0.0.16"
 description = "Fan code reviewers across multiple agent harnesses and merge one verdict."
 readme = "README.md"
 requires-python = ">=3.14"
@@ -30,6 +30,9 @@ dependencies = [
     # Validate harness output against a reviewer's (possibly custom) finding schema. Already in the
     # tree transitively (claude-agent-sdk -> mcp), but declared directly so the import is guaranteed.
     "jsonschema>=4.26",
+    # The `add/update/...` picker + confirm screens. Already in the tree via typer, but declared
+    # directly since aeview imports it.
+    "rich>=13",
     "claude-agent-sdk>=0.2.176",
     "openai-codex>=0.144.4",
     "github-copilot-sdk>=1.0.29",
