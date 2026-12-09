@@ -377,6 +377,9 @@ class RunManifest(BaseModel):
     cwd: Path | None = None
     pid: int | None = None
     pr: ReviewedPr | None = None
+    # Populated by both live `run --post-comments` and manual `aeview post-comments` runs. Its
+    # presence alone does NOT mean the run posted live: use `live_post` for live `--post-comments`
+    # behavior, and `pr_post` when reading/resetting general posting state (e.g. duplicate guards).
     pr_post: PrPost | None = None
 
     @property
@@ -387,6 +390,12 @@ class RunManifest(BaseModel):
         if self.invocation.post_comments and self.pr is not None and self.pr_post is not None:
             return self.pr, self.pr_post
         return None
+
+    @model_validator(mode="after")
+    def _post_comments_consistent(self) -> RunManifest:
+        if self.invocation.post_comments and (self.pr is None or self.pr_post is None):
+            raise ValueError("invocation.post_comments requires both `pr` and `pr_post`")
+        return self
 
     @model_validator(mode="before")
     @classmethod

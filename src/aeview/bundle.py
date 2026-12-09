@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .schema import PrTarget, ScopeSpec
+from .schema import ReviewedPr, ScopeSpec
 from .scope import ResolvedScope
 
 INLINE_MAX_BYTES = 256 * 1024
@@ -28,8 +28,7 @@ class Bundle:
     inspect: list[str] = field(default_factory=list)
     commits: str = ""
     diff_bytes: int = 0
-    head_sha: str | None = None  # pr scope: the commit the diff was taken against (anchors posts)
-    pr_target: PrTarget | None = None  # pr scope: the PR identity captured at run start
+    pr: ReviewedPr | None = None  # pr scope: PR identity, pinned head SHA, and base branch
 
     @property
     def is_empty(self) -> bool:
@@ -60,6 +59,5 @@ def build_bundle(resolved: ResolvedScope) -> Bundle:
         inspect=resolved.inspect,
         commits=resolved.commits,
         diff_bytes=diff_bytes,
-        head_sha=resolved.head_sha,
-        pr_target=resolved.pr_target,
+        pr=resolved.pr,
     )

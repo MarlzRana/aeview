@@ -349,24 +349,27 @@ def test_pr_scope_uses_gh_diff(git_repo, stub_gh):
     assert "pr_file.py" in r.diff
     assert r.spec.base == "main"
     # No head SHA fetched unless the caller will post (capture_head); a plain review shouldn't pay.
-    assert r.head_sha is None
+    assert r.pr is None
 
 
 def test_pr_scope_captures_head_for_posting(git_repo, stub_gh):
     # With capture_head, the head, PR target, and base branch are pinned so posted comments (now
     # or later via `aeview post-comments`) anchor to the reviewed commit and detect PR drift.
     r = _resolve(git_repo, "pr", capture_head=True)
-    assert r.head_sha == "deadbeefcafe"
+    assert r.pr is not None
+    assert r.pr.head_sha == "deadbeefcafe"
+    assert r.pr.base_ref == "main"
     assert r.spec.base == "main"
-    assert r.pr_target is not None
-    assert (r.pr_target.number, r.pr_target.owner, r.pr_target.repo) == (7, "o", "r")
+    assert (r.pr.target.number, r.pr.target.owner, r.pr.target.repo) == (7, "o", "r")
 
 
 def test_pr_scope_captures_target_and_base_with_explicit_pr_number(git_repo, stub_gh):
     r = _resolve(git_repo, "pr", "7", capture_head=True)
-    assert r.head_sha == "deadbeefcafe"
+    assert r.pr is not None
+    assert r.pr.head_sha == "deadbeefcafe"
+    assert r.pr.base_ref == "main"
     assert r.spec.base == "main"
-    assert r.pr_target is not None and r.pr_target.number == 7
+    assert r.pr.target.number == 7
 
 
 def test_pr_scope_head_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monkeypatch):
@@ -384,9 +387,8 @@ def test_pr_scope_head_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monk
     )
     monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
     r = _resolve(git_repo, "pr", capture_head=True)
-    assert r.head_sha is None
+    assert r.pr == ReviewedPr(target=target, head_sha=None, base_ref="main")
     assert r.spec.base == "main"
-    assert r.pr_target == target
 
 
 def test_pr_scope_base_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monkeypatch):
@@ -404,19 +406,54 @@ def test_pr_scope_base_moved_midfetch_yields_no_head_sha(git_repo, stub_gh, monk
     )
     monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
     r = _resolve(git_repo, "pr", capture_head=True)
-    assert r.head_sha is None
-    assert r.pr_target == target
+    assert r.pr == ReviewedPr(target=target, head_sha=None, base_ref=None)
     assert r.spec.base is None
+
+
+def test_pr_scope_post_diff_snapshot_failure_drops_head_pin(git_repo, stub_gh, monkeypatch):
+    # Pre-diff snapshot succeeds, post-diff snapshot fails -> cannot prove the diff still matches
+    # `before.head_sha`, so drop the head pin while keeping the PR target and base branch.
+    from aeview import scope
+    from aeview.schema import PrTarget, ReviewedPr
+
+    target = PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r")
+    snaps = iter([ReviewedPr(target=target, head_sha="sha_before", base_ref="main"), None])
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
+    r = _resolve(git_repo, "pr", capture_head=True)
+    assert r.pr == ReviewedPr(target=target, head_sha=None, base_ref="main")
+    assert r.spec.base == "main"
+
+
+def test_pr_scope_pre_diff_missing_head_sha_short_circuits(git_repo, stub_gh, monkeypatch):
+    # Pre-diff snapshot has target/base but no head_sha -> skip the second snapshot call and keep
+    # the PR target and base branch with `head_sha=None`.
+    from aeview import scope
+    from aeview.schema import PrTarget, ReviewedPr
+
+    target = PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r")
+    calls = 0
+
+    def snap(cwd, value):
+        nonlocal calls
+        calls += 1
+        return ReviewedPr(target=target, head_sha=None, base_ref="main")
+
+    monkeypatch.setattr(scope, "_pr_snapshot", snap)
+    r = _resolve(git_repo, "pr", capture_head=True)
+    assert calls == 1
+    assert r.pr == ReviewedPr(target=target, head_sha=None, base_ref="main")
+    assert r.spec.base == "main"
 
 
 def test_pr_scope_snapshot_failure_falls_back_to_pr_base(git_repo, stub_gh, monkeypatch):
     # If the pre-diff snapshot fails transiently on a current-branch PR while `gh pr diff`
-    # succeeds, fall back to `_pr_base` so the prompt keeps the base-branch context.
+    # succeeds, fall back to `_pr_base` so the prompt keeps the base-branch context, without
+    # fabricating a PR identity.
     from aeview import scope
 
     monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: None)
     r = _resolve(git_repo, "pr", capture_head=True)
-    assert r.head_sha is None
+    assert r.pr is None
     assert r.spec.base == "main"
 
 
@@ -542,13 +579,14 @@ def _head(repo) -> str:
 def test_pr_scope_waits_for_github_to_catch_up_with_the_push(pushed_pr, stub_gh):
     pushed_pr.state["lag"] = 3  # GitHub still reports the previous head for a few reads
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
-    assert r.head_sha == pushed_pr.local  # pinned to the pushed commit, not summary-only/stale
+    assert r.pr is not None
+    assert r.pr.head_sha == pushed_pr.local  # pinned to the pushed commit, not summary-only/stale
     assert r.notice is None
 
 
 def test_pr_scope_already_caught_up_pins_without_polling(pushed_pr, stub_gh):
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
-    assert r.head_sha == pushed_pr.local
+    assert r.pr is not None and r.pr.head_sha == pushed_pr.local
     assert r.notice is None
     assert not pushed_pr.state.get("polled")
 
@@ -565,14 +603,14 @@ def test_pr_scope_waits_after_a_force_push(pushed_pr, stub_gh, rewrite):
     pushed_pr.state["stale"] = pushed_pr.local
     pushed_pr.state["lag"] = 3
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
-    assert r.head_sha == _head(pushed_pr.repo)
+    assert r.pr is not None and r.pr.head_sha == _head(pushed_pr.repo)
     assert r.notice is None
 
 
 def test_pr_scope_lagging_past_the_wait_says_so(pushed_pr, stub_gh):
     pushed_pr.state["lag"] = 10_000  # never catches up within the (shortened) wait
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
-    assert r.head_sha == pushed_pr.old  # consistent with the diff GitHub served
+    assert r.pr is not None and r.pr.head_sha == pushed_pr.old  # consistent with the served diff
     assert r.notice is not None
     assert "hasn't caught up" in r.notice
 
@@ -604,7 +642,7 @@ def test_pr_scope_unpushed_wip_still_waits_for_the_push(pushed_pr, stub_gh):
     commit(pushed_pr.repo, "f.py", "v = 3\n", "unpushed")
     pushed_pr.state["lag"] = 3
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
-    assert r.head_sha == pushed_pr.local  # the pushed tip
+    assert r.pr is not None and r.pr.head_sha == pushed_pr.local  # the pushed tip
     assert r.notice is not None
     assert "1 commit(s) not pushed" in r.notice
 
@@ -633,7 +671,7 @@ def test_pr_scope_head_pushed_elsewhere_skips_the_wait(pushed_pr, stub_gh):
     assert r.notice is not None
     assert "the PR has commits your local branch doesn't" in r.notice
     assert not pushed_pr.state.get("polled")
-    assert r.head_sha == pushed_pr.state["stale"]  # the head GitHub's diff was computed against
+    assert r.pr is not None and r.pr.head_sha == pushed_pr.state["stale"]  # served diff head
 
 
 def test_pr_scope_other_pr_with_a_same_named_branch_skips_the_wait(pushed_pr, stub_gh):
@@ -647,7 +685,8 @@ def test_pr_scope_other_pr_with_a_same_named_branch_skips_the_wait(pushed_pr, st
 
 def test_pr_scope_explicit_number_of_the_current_branch_waits(pushed_pr, stub_gh):
     pushed_pr.state["lag"] = 3
-    assert _resolve(pushed_pr.repo, "pr", "7", capture_head=True).head_sha == pushed_pr.local
+    r = _resolve(pushed_pr.repo, "pr", "7", capture_head=True)
+    assert r.pr is not None and r.pr.head_sha == pushed_pr.local
 
 
 @pytest.mark.parametrize("head", [None, 5])
@@ -708,7 +747,7 @@ def test_pr_scope_head_moving_mid_fetch_still_drops_the_pin(pushed_pr, stub_gh, 
 
     monkeypatch.setattr(scope, "_pr_snapshot", moves_during_the_bracket)
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
-    assert r.head_sha is None
+    assert r.pr is not None and r.pr.head_sha is None
 
 
 def test_pr_scope_head_branch_without_a_tracking_ref_skips_the_wait(pushed_pr, stub_gh):
@@ -726,7 +765,7 @@ def test_pr_scope_branch_tracking_another_ref_still_waits_on_the_pr_branch(pushe
     git(pushed_pr.repo, "branch", "--set-upstream-to=origin/main")
     pushed_pr.state["lag"] = 3
     r = _resolve(pushed_pr.repo, "pr", capture_head=True)
-    assert r.head_sha == pushed_pr.local
+    assert r.pr is not None and r.pr.head_sha == pushed_pr.local
     assert r.notice is None
 
 

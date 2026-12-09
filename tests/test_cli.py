@@ -1695,13 +1695,14 @@ def test_resume_coordinates_lock_with_post_comments(
     # A `--post-comments` run whose initial post failed with 422 can be posted by either
     # `resume` (post-only path) or `post-comments`. When both race after their initial reads,
     # the shared per-run lock must ensure only one submits a GitHub review.
+    import contextlib
     import threading
-    import time
 
     import typer
 
     from aeview import cli
     from aeview.github import GitHubError
+    from aeview.runstore import RunLockedError
 
     real_post = cli.post_review
     monkeypatch.setattr(
@@ -1712,9 +1713,10 @@ def test_resume_coordinates_lock_with_post_comments(
     store = _only_run()
 
     real_load = cli._load_manifest_or_exit
-    real_resolve = cli.resolve_pr_state
+    real_lock = RunStore.lock
     post_started = threading.Event()
     resume_may_lock = threading.Event()
+    resume_hit_lock = threading.Event()
     post_count = 0
     post_lock = threading.Lock()
 
@@ -1724,17 +1726,28 @@ def test_resume_coordinates_lock_with_post_comments(
             resume_may_lock.wait(timeout=5)
         return res
 
+    @contextlib.contextmanager
+    def spy_lock(self):
+        try:
+            with real_lock(self):
+                yield
+        except RunLockedError:
+            if threading.current_thread().name == "resume-thread":
+                resume_hit_lock.set()
+            raise
+
     def slow_post(*args, **kwargs):
         nonlocal post_count
         with post_lock:
             post_count += 1
         post_started.set()
         resume_may_lock.set()
-        time.sleep(0.15)
+        # Hold the lock deterministically until `resume-thread` actually collides with it.
+        assert resume_hit_lock.wait(timeout=5)
         return real_post(*args, **kwargs)
 
     monkeypatch.setattr(cli, "_load_manifest_or_exit", pause_resume_after_initial_read)
-    monkeypatch.setattr(cli, "resolve_pr_state", real_resolve)
+    monkeypatch.setattr(RunStore, "lock", spy_lock)
     monkeypatch.setattr(cli, "post_review", slow_post)
 
     results: dict[str, int] = {}
@@ -1837,3 +1850,20 @@ def test_post_comments_cmd_repairs_reconciled_interrupted_run(
     repaired = store.read_manifest()
     assert repaired.overall == "done" and repaired.finished_at is not None
     assert repaired.pr_post is not None and repaired.pr_post.review_url
+
+
+def test_run_post_comments_rejects_mismatched_pr_target(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch
+):
+    # If `resolve_pr_target` returns a different PR than the reviewed diff's snapshot, fail fast
+    # instead of silently overwriting the snapshot's target.
+    from aeview import cli
+
+    other = PrTarget(number=99, url="https://github.com/o/r/pull/99", owner="o", repo="r")
+    monkeypatch.setattr(cli, "resolve_pr_target", lambda cwd, value: other)
+    monkeypatch.chdir(git_repo)
+    res = CliRunner().invoke(
+        app, ["run", "--scope", "pr", "--reviewers", "default", "--post-comments"]
+    )
+    assert res.exit_code == 2
+    assert "PR #99" in res.stderr and "PR #7" in res.stderr

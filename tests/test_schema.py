@@ -149,3 +149,40 @@ def test_reviewed_pr_from_gh_record_valid_and_rejection_cases():
         {"number": "7", "url": "https://github.com/o/r/pull/7"},
     ]:
         assert ReviewedPr.from_gh_record(bad) is None
+
+
+def test_run_manifest_rejects_post_comments_without_pr_or_pr_post():
+    from aeview.schema import Invocation, PrPost, ScopeSpec
+
+    target = PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r")
+    inv = Invocation(reviewers=["default"], scope=ScopeSpec(type="pr"), post_comments=True)
+    with pytest.raises(ValidationError, match="invocation.post_comments"):
+        RunManifest(
+            run_id="r1",
+            created_at="2026-01-01T00:00:00Z",
+            overall="done",
+            invocation=inv,
+            roster=[],
+            pr=None,
+            pr_post=PrPost(),
+        )
+    with pytest.raises(ValidationError, match="invocation.post_comments"):
+        RunManifest(
+            run_id="r2",
+            created_at="2026-01-01T00:00:00Z",
+            overall="done",
+            invocation=inv,
+            roster=[],
+            pr=ReviewedPr(target=target),
+            pr_post=None,
+        )
+    ok = RunManifest(
+        run_id="r3",
+        created_at="2026-01-01T00:00:00Z",
+        overall="done",
+        invocation=inv,
+        roster=[],
+        pr=ReviewedPr(target=target),
+        pr_post=PrPost(),
+    )
+    assert ok.live_post is not None

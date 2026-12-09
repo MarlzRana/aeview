@@ -238,6 +238,15 @@ def run(
         # Resolve (and require an open) PR before the fan-out, so --post-comments fails fast instead
         # of spending a whole panel only to find nowhere to post.
         pr_target = resolve_pr_target(cwd, value) if post_comments else None
+        if (
+            pr_target is not None
+            and plan.bundle.pr is not None
+            and plan.bundle.pr.target != pr_target
+        ):
+            raise GitHubError(
+                f"--post-comments resolved PR #{pr_target.number}, "
+                f"but the reviewed diff came from PR #{plan.bundle.pr.target.number}"
+            )
     except (ScopeError, ResolveError, GitHubError) as exc:
         typer.echo(f"aeview: {exc}", err=True)
         raise typer.Exit(EXIT_ERROR) from exc
@@ -266,13 +275,17 @@ def run(
     if pr_target is not None:
         # Posted before the run dir exists: if GitHub won't take a comment, fail fast (like a
         # missing PR) rather than spend a whole panel with nowhere to post.
+        head_sha = plan.bundle.pr.head_sha if plan.bundle.pr is not None else None
         try:
-            progress = open_progress(pr_target, run_id, plan.roster, plan.bundle.head_sha, cwd)
+            progress = open_progress(pr_target, run_id, plan.roster, head_sha, cwd)
         except GitHubError as exc:
             typer.echo(f"aeview: {exc}", err=True)
             raise typer.Exit(EXIT_ERROR) from exc
         typer.echo(f"aeview: posted a live progress comment to PR #{pr_target.number}", err=True)
-        plan = replace(plan, bundle=replace(plan.bundle, pr_target=pr_target))
+        if plan.bundle.pr is None:
+            # `_pr_snapshot` failed transiently while `resolve_pr_target` succeeded: record the
+            # target with `head_sha=None` so live `--post-comments` still posts summary-only.
+            plan = replace(plan, bundle=replace(plan.bundle, pr=ReviewedPr(target=pr_target)))
         pr_post = PrPost(progress_comment_id=progress.comment_id)
     try:
         report = asyncio.run(_execute(plan, settings, cwd, run_id, pr_post, progress))
@@ -635,13 +648,6 @@ async def _execute(
     if plan.dedup is not None:
         store.write_dedup_prompt_source(plan.dedup.source.text)
 
-    reviewed_pr: ReviewedPr | None = None
-    if plan.bundle.pr_target is not None:
-        reviewed_pr = ReviewedPr(
-            target=plan.bundle.pr_target,
-            head_sha=plan.bundle.head_sha,
-            base_ref=plan.bundle.scope.base,
-        )
     manifest = RunManifest(
         run_id=store.run_id,
         created_at=now_iso(),
@@ -656,7 +662,7 @@ async def _execute(
         dedup=plan.dedup.plan if plan.dedup is not None else None,
         cwd=cwd,  # resume re-runs from here, not the caller's cwd
         pid=os.getpid(),  # recorded so liveness can tell a live run from a crash
-        pr=reviewed_pr,
+        pr=plan.bundle.pr,
         pr_post=pr_post,
     )
     store.write_manifest(manifest)
@@ -996,9 +1002,16 @@ def _finish_complete_run_on_resume(
         _mark_terminal(store, manifest, report)
 
 
-def _claim_for_resume(
-    store: RunStore, rid: str, json_out: bool
-) -> tuple[RunManifest, list[RosterEntry], dict[str, str], dict[str, dict], Path]:
+@dataclass(slots=True)
+class _ResumeClaim:
+    manifest: RunManifest
+    pending: list[RosterEntry]
+    prompts: dict[str, str]
+    schemas: dict[str, dict[str, object]]
+    cwd: Path
+
+
+def _claim_for_resume(store: RunStore, rid: str, json_out: bool) -> _ResumeClaim:
     """Acquire the per-run lock, verify not running, handle the already-complete fast path, or
     load frozen prompts/schemas and claim ownership for a resume fan-out."""
     with _locked_manifest(
@@ -1036,7 +1049,7 @@ def _claim_for_resume(
             raise typer.Exit(EXIT_ERROR) from exc
         # Reuse each reviewer's frozen finding schema. A run created before custom-schemas has no
         # schema.json; a missing (or unreadable/corrupt) one falls back to the built-in default.
-        schemas: dict[str, dict] = {}
+        schemas: dict[str, dict[str, object]] = {}
         for r in reviewer_names:
             try:
                 schemas[r] = store.read_review_schema(r)
@@ -1057,7 +1070,13 @@ def _claim_for_resume(
             manifest.pr_post.review_attempted = False
             manifest.pr_post.review_url = None
         store.write_manifest(manifest)
-        return manifest, pending, prompts, schemas, cwd
+        return _ResumeClaim(
+            manifest=manifest,
+            pending=pending,
+            prompts=prompts,
+            schemas=schemas,
+            cwd=cwd,
+        )
 
 
 @app.command()
@@ -1068,19 +1087,19 @@ def resume(
     """Re-run a run's non-`done` reviews against its frozen bundle, then re-merge."""
     rid, _ = _load_manifest_or_exit(run_id)
     store = RunStore(rid)
-    manifest, pending, prompts, schemas, cwd = _claim_for_resume(store, rid, json_out)
+    claim = _claim_for_resume(store, rid, json_out)
 
-    progress = _resume_progress(store, manifest, cwd)
+    progress = _resume_progress(store, claim.manifest, claim.cwd)
     settings = load_settings()
     try:
         report = asyncio.run(
             _run_reviews_and_merge(
                 store,
-                manifest,
-                pending,
-                prompts,
-                schemas,
-                cwd,
+                claim.manifest,
+                claim.pending,
+                claim.prompts,
+                claim.schemas,
+                claim.cwd,
                 settings.review_timeout_seconds,
                 settings.override_harness_binaries,
                 progress,
@@ -1160,24 +1179,28 @@ def _check_not_running_or_duplicate(rid: str, manifest: RunManifest, *, force: b
             err=True,
         )
         raise typer.Exit(EXIT_ERROR)
+    if force:
+        return
     existing_post = manifest.pr_post
-    if not force and existing_post is not None:
-        pr_label = f"PR #{manifest.pr.target.number}" if manifest.pr is not None else "the PR"
-        if existing_post.review_url is not None:
-            typer.echo(
-                f"aeview: run '{rid}' was already posted to {pr_label} "
-                f"({existing_post.review_url}); pass --force to post again",
-                err=True,
-            )
-            raise typer.Exit(EXIT_ERROR)
-        if existing_post.review_attempted:
-            where = f" ({manifest.pr.target.url})" if manifest.pr is not None else ""
-            typer.echo(
-                f"aeview: an earlier attempt to post run '{rid}' to {pr_label} "
-                f"may have succeeded — check the PR{where}; pass --force to post anyway",
-                err=True,
-            )
-            raise typer.Exit(EXIT_ERROR)
+    if existing_post is None:
+        return
+    pr = manifest.pr
+    pr_label = f"PR #{pr.target.number}" if pr is not None else "the PR"
+    if existing_post.review_url is not None:
+        typer.echo(
+            f"aeview: run '{rid}' was already posted to {pr_label} "
+            f"({existing_post.review_url}); pass --force to post again",
+            err=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
+    if existing_post.review_attempted:
+        where = f" ({pr.target.url})" if pr is not None else ""
+        typer.echo(
+            f"aeview: an earlier attempt to post run '{rid}' to {pr_label} "
+            f"may have succeeded — check the PR{where}; pass --force to post anyway",
+            err=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
 
 
 def _load_postable_report(store: RunStore, rid: str, manifest: RunManifest) -> Report:

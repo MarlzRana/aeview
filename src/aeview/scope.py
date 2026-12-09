@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .process import run_sync
-from .schema import PrTarget, ReviewedPr, ScopeSpec
+from .schema import ReviewedPr, ScopeSpec
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's well-known empty tree object
 UNTRACKED_FILE_CAP = 24 * 1024  # bytes of diff emitted per untracked file
@@ -63,12 +63,9 @@ class ResolvedScope:
     inspect: list[str] = field(default_factory=list)
     commits: str = ""
     inline_only: bool = False
-    # For pr scope: the head commit the diff was taken against, captured with the diff so a review
-    # posted later anchors its comments to the *reviewed* commit — not a commit pushed afterwards.
-    head_sha: str | None = None
-    # For pr scope: the reviewed PR identity (number, url, owner, repo), persisted in run.json so
-    # `aeview post-comments` can target the exact PR later without guessing from the current branch.
-    pr_target: PrTarget | None = None
+    # For pr scope: the PR identity, pinned head commit, and base branch captured with the diff so
+    # comments posted now (`--post-comments`) or later (`aeview post-comments`) anchor safely.
+    pr: ReviewedPr | None = None
     # A user-facing heads-up about what was (not) reviewed, surfaced on stderr by the caller.
     notice: str | None = None
 
@@ -387,8 +384,7 @@ def _result(
     diff: str,
     inspect: list[str],
     commits: str = "",
-    head_sha: str | None = None,
-    pr_target: PrTarget | None = None,
+    pr: ReviewedPr | None = None,
     notice: str | None = None,
 ) -> ResolvedScope:
     return ResolvedScope(
@@ -397,8 +393,7 @@ def _result(
         summary=summarize_diff(diff),
         inspect=inspect,
         commits=commits,
-        head_sha=head_sha,
-        pr_target=pr_target,
+        pr=pr,
         notice=notice,
     )
 
@@ -451,32 +446,34 @@ def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedSco
     # and baseRefName are identical before and after, the diff matches that exact PR state so
     # comments (now or later via `aeview post-comments`) anchor safely. If either moves mid-fetch
     # (a push or base-branch retarget), leave head_sha None so nothing anchors to a mismatched diff.
-    notice = _await_push_and_notice(cwd, value) if capture_head else None
-    before = _pr_snapshot(cwd, value) if capture_head else None
-    args = ["pr", "diff"] + ([value] if value else [])
-    diff = _gh(args, cwd)
     # PR diff is fetched over the network; the read-only sandbox blocks re-fetching, so
     # self-collect must read the frozen diff file rather than re-run gh -> no inspect cmd.
+    args = ["pr", "diff"] + ([value] if value else [])
     if not capture_head:
+        diff = _gh(args, cwd)
+        base = _pr_base(cwd) if not value else None
+        return _result("pr", base, diff, [])
+
+    notice = _await_push_and_notice(cwd, value)
+    before = _pr_snapshot(cwd, value)
+    diff = _gh(args, cwd)
+    if before is None:
         base = _pr_base(cwd) if not value else None
         return _result("pr", base, diff, [], notice=notice)
 
-    # Short-circuit the post-diff read when the pre-diff snapshot failed or had no head SHA.
-    after = _pr_snapshot(cwd, value) if before and before.head_sha else None
-    snap = after or before
-    pr_target = snap.target if snap is not None else None
-    stable = (
-        before is not None
-        and after is not None
-        and (before.head_sha, before.base_ref) == (after.head_sha, after.base_ref)
+    # Short-circuit the post-diff read when the pre-diff snapshot had no head SHA.
+    after = _pr_snapshot(cwd, value) if before.head_sha else None
+    stable = after is not None and (before.head_sha, before.base_ref) == (
+        after.head_sha,
+        after.base_ref,
     )
-    head_sha = before.head_sha if stable and before is not None else None
-    base: str | None = None
-    if before is not None and (after is None or before.base_ref == after.base_ref):
-        base = before.base_ref
-    elif before is None and not value:
-        base = _pr_base(cwd)
-    return _result("pr", base, diff, [], head_sha=head_sha, pr_target=pr_target, notice=notice)
+    base = before.base_ref if (after is None or before.base_ref == after.base_ref) else None
+    pr = ReviewedPr(
+        target=(after or before).target,
+        head_sha=before.head_sha if stable else None,
+        base_ref=base,
+    )
+    return _result("pr", base, diff, [], pr=pr, notice=notice)
 
 
 def _await_push_and_notice(cwd: Path, value: str | None) -> str | None:

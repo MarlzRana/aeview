@@ -491,6 +491,15 @@ def test_resolve_pr_state_incomplete_record_raises(tmp_path, monkeypatch, record
         resolve_pr_state(tmp_path, None, needed_by="post-comments")
 
 
+@pytest.mark.parametrize("payload", [[], "x", 42, None])
+def test_resolve_pr_state_non_dict_record_raises(tmp_path, monkeypatch, payload):
+    from aeview.process import ProcResult
+
+    monkeypatch.setattr(github, "run_sync", lambda *a, **k: ProcResult(0, json.dumps(payload), ""))
+    with pytest.raises(GitHubError, match="unexpected PR record"):
+        resolve_pr_state(tmp_path, None, needed_by="post-comments")
+
+
 # --- post_review ----------------------------------------------------------------------
 
 
