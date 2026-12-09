@@ -410,6 +410,29 @@ async def test_missing_result_event_is_non_transient(spawn, tmp_path):
     assert ei.value.transient is False
 
 
+@pytest.mark.parametrize("bad_result", ["not-a-dict", None])
+async def test_non_dict_result_value_raises_no_result_event_and_cleans_init_conversation(
+    spawn, tmp_path, bad_result
+):
+    calls, queue = spawn
+    stream = _jsonl(
+        _init_event("conv-init-only"),
+        {"event": "result", "result": bad_result},
+    )
+    queue.append(FakeProc(stream, returncode=0))
+    with pytest.raises(AdapterError, match="no result event") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert ei.value.transient is False
+    assert calls[1]["argv"] == [
+        "/bin/agy",
+        "conversations",
+        "clean",
+        "--yes",
+        "--",
+        "conv-init-only",
+    ]
+
+
 async def test_missing_structured_output_is_non_transient(spawn, tmp_path):
     _, queue = spawn
     queue.append(FakeProc(_jsonl(_init_event(), _result_event(None)), returncode=0))
@@ -829,7 +852,7 @@ async def test_unexpected_exception_in_run_structured_is_normalized_and_logged(
 ):
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
     log = tmp_path / "review.log"
-    # Non-JSON-serializable schema triggers TypeError in json.dump inside _write_schema_file.
+    # Non-JSON-serializable schema triggers TypeError in json.dump inside _schema_file.
     bad_schema = {"type": "object", "bad": object()}
     with pytest.raises(AdapterError, match="antigravity run failed") as ei:
         await AntigravityAdapter().run_structured("p", bad_schema, "gemini-4-neon", tmp_path, log)

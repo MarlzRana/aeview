@@ -96,6 +96,7 @@ async def communicate_jsonl(
                 if cancelled is not None:
                     raise cancelled
             else:
+                # Mark sibling exceptions retrieved; gather only consumes the first.
                 for task in io_tasks:
                     if not task.cancelled():
                         task.exception()
@@ -171,7 +172,9 @@ async def kill_group(
     """
     pid = proc.pid
     if proc.returncode is not None:
-        if not check_group or not signal_group(pid, signal.SIGTERM):
+        if not check_group:
+            return
+        if not signal_group(pid, signal.SIGTERM):
             return
     elif not signal_group(pid, signal.SIGTERM):
         with contextlib.suppress(OSError):

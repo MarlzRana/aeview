@@ -32,7 +32,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import which
@@ -138,21 +138,20 @@ class AntigravityAdapter:
         effort = self._resolve_effort(thinking)
         agy_bin = self._resolve_binary()
         writer = EventLogWriter(log_path, harness=self.name, model=model)
-        schema_path: Path | None = None
         state = _StreamState()
         try:
-            schema_path = _write_schema_file(schema)
-            argv = self._argv(agy_bin, schema_path, model, effort)
-            payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
-            async with asyncio.timeout(timeout):
-                returncode, stderr_text = await communicate_jsonl(
-                    argv,
-                    cwd=cwd,
-                    stdin_text=payload,
-                    writer=writer,
-                    on_event=state.observe,
-                    label=self.name,
-                )
+            with _schema_file(schema) as schema_path:
+                argv = self._argv(agy_bin, schema_path, model, effort)
+                payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+                async with asyncio.timeout(timeout):
+                    returncode, stderr_text = await communicate_jsonl(
+                        argv,
+                        cwd=cwd,
+                        stdin_text=payload,
+                        writer=writer,
+                        on_event=state.observe,
+                        label=self.name,
+                    )
             out = self._interpret(state.last_result, returncode, stderr_text)
             if validate is not None:
                 try:
@@ -179,9 +178,6 @@ class AntigravityAdapter:
             writer.result()
             return out
         finally:
-            if schema_path is not None:
-                with contextlib.suppress(OSError):
-                    schema_path.unlink(missing_ok=True)
             writer.close()
             if state.conversation_id:
                 await _cleanup_conversation(agy_bin, state.conversation_id)
@@ -283,7 +279,8 @@ class AntigravityAdapter:
         return thinking
 
 
-def _write_schema_file(schema: dict) -> Path:
+@contextlib.contextmanager
+def _schema_file(schema: dict) -> Iterator[Path]:
     try:
         fd, raw_path = tempfile.mkstemp(prefix="aeview-agy-schema-", suffix=".json")
     except OSError as exc:
@@ -292,17 +289,17 @@ def _write_schema_file(schema: dict) -> Path:
         ) from exc
     path = Path(raw_path)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(schema, fh)
-    except BaseException as exc:
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
-        if isinstance(exc, OSError):
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(schema, fh)
+        except OSError as exc:
             raise AdapterError(
                 f"antigravity failed to write schema file: {exc}", transient=False
             ) from exc
-        raise
-    return path
+        yield path
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
 
 
 async def _cleanup_conversation(agy_bin: str, conversation_id: str) -> None:
