@@ -4,28 +4,33 @@ Runs Antigravity through its headless stream-JSON CLI (`agy --input-format strea
 --output-format stream-json --json-schema <path>`), wrapped in Anthropic Sandbox Runtime (`srt`)
 so the whole process tree is read-anywhere / write-nowhere at the OS level while read-only shell
 commands (`rg`, `grep`, `find`, `ls`, `git diff/log/show/status`) stay available for full review
-context. The prompt is fed as a single NDJSON user event on stdin so large inline diffs never hit
-OS argv limits. `agy` validates and reprompts against the JSON Schema and emits `structured_output`
-on the terminal `result` event (`schema_support="validated"`).
+context. The prompt is fed verbatim as a single NDJSON user event on stdin so large inline diffs
+never hit OS argv limits. `agy` validates and reprompts against the JSON Schema and emits
+`structured_output` on the terminal `result` event (`schema_support="validated"`).
 
-Read-only enforcement layers (live-verified against `agy 1.5.20` + `srt`):
+Read-only enforcement & isolation (live-verified against `agy 1.5.20` + `srt`):
+- Each invocation gets an isolated per-review `agy-home/` and `agy-tmp/` beside `log_path`
+  (mirroring `pi.py`'s isolation). `agy-home/.gemini/antigravity-cli/` is seeded with minimal
+  state files (`installation_id`, `jetski_state.pbtxt`, `antigravity-oauth-token` at `0o600` —
+  deliberately NOT the user's `settings.json`, so interactive allow-lists, MCP servers, and hooks
+  cannot leak into the review); on macOS, `agy-home/Library/Keychains` symlinks read-only to
+  `~/Library/Keychains` so Keychain silent auth works without granting writes to the real home.
 - Outer `srt` OS sandbox wraps the entire `agy` process tree with `allowPty: true` (for
-  `run_command` PTY allocation), `allowLocalBinding: true` (`agy` binds `127.0.0.1:0`),
-  `allowAllUnixSockets: true`, a network domain allowlist (`harnessSettings.antigravity`), and
-  writes permitted only under `~/.gemini/antigravity-cli/` (for conversation state and
-  `bin/agentapi`, with `settings.json`, `antigravity-oauth-token`, `builtin/`, and `plugins/`
-  denied) plus this review's `agy-tmp/` dir. Writes anywhere in the repo are blocked by the OS.
+  `run_command` PTY allocation), `allowLocalBinding: true` (`agy` binds `127.0.0.1:0`), a
+  network domain allowlist (`harnessSettings.antigravity`), and `allowWrite` scoped strictly to
+  `agy-home/.gemini/` and `agy-tmp/`. Neither the repo nor the user's real home is writable.
 - Inner `agy --settings` JSON (session-only, never saved) sets `toolPermission: "always-proceed"`
   (so read-only shell commands run headlessly inside `srt`), `allowNonWorkspaceAccess: true`,
   `enableTerminalSandbox: false` (`srt` already wraps the tree), and `permissions.deny` blocking
   `write_file(*)`, `write_file(/)`, `read_url(*)`, `execute_url(*)`, and `mcp(*)` as
   defense-in-depth.
 - `--disable-slash-commands` prevents prompt text from triggering slash-command/skill expansion.
+- `finally` removes the entire per-review `agy-home/` (after unlinking any `Keychains` symlink),
+  leaving zero conversation state or seeded credentials on disk and running no unsandboxed
+  post-review subprocess.
 
 `agy` and `srt` are PATH-gated (not bundled). `settings.overrideHarnessBinaries["antigravity"]` is
 argv[0] for `agy`; absent/empty falls back to `which("agy")`; `srt` is always `which("srt")`.
-Each invocation's saved conversation is best-effort deleted via `agy conversations clean --yes --
-<id>` in `finally` so reviews don't leak disk state.
 """
 
 from __future__ import annotations
@@ -34,7 +39,6 @@ import asyncio
 import contextlib
 import json
 import os
-import re
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator
@@ -42,7 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from shutil import which
 
-from ..config import AntigravityHarnessSettings, load_settings
+from ..config import load_settings
 from ..process import run_sync
 from ..schema import Usage
 from .base import (
@@ -57,18 +61,17 @@ from .base import (
     run_review,
 )
 from .eventlog import EventLogWriter
-from .subproc import communicate_jsonl, kill_group
+from .subproc import communicate_jsonl
 
 # Valid `--effort` levels accepted by the `agy` CLI; "default"/None leaves the flag unset.
 _EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
-# Built-in Google/Antigravity API hosts hit by `agy`. Custom proxies / endpoints go in
-# harnessSettings.antigravity.extraSandboxAllowedDomains (or a full replacement via only…).
+# Built-in Google API hosts hit by `agy` (including OAuth token refresh on oauth2.googleapis.com).
+# Custom proxies / endpoints go in harnessSettings.antigravity.extraSandboxAllowedDomains (or a
+# full replacement via onlySandboxAllowedDomains).
 BUILTIN_ALLOWED_DOMAINS: tuple[str, ...] = (
     "googleapis.com",
     "*.googleapis.com",
-    "google.com",
-    "*.google.com",
 )
 
 _SRT_BIN = "srt"
@@ -76,10 +79,14 @@ _SRT_BIN = "srt"
 # points crypto/x509 at the system CA bundle directly.
 _SYSTEM_SSL_CERT_FILE = Path("/etc/ssl/cert.pem")
 
+# Minimal files copied from ~/.gemini/antigravity-cli into the per-review `agy-home/`.
+# Deliberately excludes `settings.json` so user allow-lists, MCP servers, and hooks stay isolated.
+_SEEDED_HOME_FILES = ("installation_id", "jetski_state.pbtxt", "antigravity-oauth-token")
+
 # Session-only settings passed via `agy --settings` (never persisted to settings.json).
-# Outer `srt` enforces OS-level write-nowhere across the repo and network domain allowlisting, so
-# `toolPermission: "always-proceed"` safely permits read-only `run_command` (rg/git/ls) while
-# deny rules block file-write, URL, and MCP tools as defense-in-depth.
+# Outer `srt` enforces OS-level write-nowhere across the repo and real home plus network domain
+# allowlisting, so `toolPermission: "always-proceed"` safely permits read-only `run_command`
+# (rg/git/ls) while deny rules block file-write, URL, and MCP tools as defense-in-depth.
 _READ_ONLY_SETTINGS = json.dumps(
     {
         "toolPermission": "always-proceed",
@@ -97,58 +104,64 @@ _READ_ONLY_SETTINGS = json.dumps(
     }
 )
 
-# Cap on best-effort conversation cleanup (`agy conversations clean`) in finally.
-_CLEANUP_TIMEOUT = 10.0
 
-# Single-token allowlist for conversation IDs passed to `agy conversations clean --yes -- <id>`.
-_VALID_CONV_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+def review_dirs(log_path: Path) -> tuple[Path, Path, Path]:
+    """Derive this review's isolated home, temp dir, and SRT settings path from `log_path`.
 
-
-def resolve_allowed_domains(settings: AntigravityHarnessSettings) -> list[str]:
-    """`only` replaces the built-in list (and extra is ignored); otherwise extra unions on."""
-    if settings.only_sandbox_allowed_domains is not None:
-        return list(settings.only_sandbox_allowed_domains)
-    seen = set(BUILTIN_ALLOWED_DOMAINS)
-    out = list(BUILTIN_ALLOWED_DOMAINS)
-    for host in settings.extra_sandbox_allowed_domains:
-        if host not in seen:
-            seen.add(host)
-            out.append(host)
-    return out
-
-
-def review_dirs(log_path: Path) -> tuple[Path, Path]:
-    """Derive this review's per-invocation temp dir and SRT settings path from `log_path`.
-
-    Fan-out / dedup pass `review.log` or `dedup.log` under the instance dir; keeping `agy-tmp/`
-    and `srt-settings.json` as siblings prevents concurrent reviews from colliding.
+    Fan-out / dedup pass `review.log` or `dedup.log` under the instance dir; keeping `agy-home/`,
+    `agy-tmp/`, and `srt-settings.json` as siblings prevents concurrent reviews from colliding.
     """
     review_dir = log_path.parent
-    return review_dir / "agy-tmp", review_dir / "srt-settings.json"
+    return (
+        review_dir / "agy-home",
+        review_dir / "agy-tmp",
+        review_dir / "srt-settings.json",
+    )
+
+
+def _seed_home_dir(home_dir: Path) -> Path:
+    """Create the per-review isolated `$HOME` for `agy` and return its resolved `.gemini/` dir."""
+    gemini_dir = home_dir / ".gemini"
+    agy_dir = gemini_dir / "antigravity-cli"
+    agy_dir.mkdir(parents=True, exist_ok=True)
+    real_home = Path.home().resolve()
+    # On macOS, agy reads OAuth credentials from the login Keychain under $HOME/Library/Keychains.
+    # Symlinking only Keychains (outside SRT allowWrite) enables read-only silent auth with zero
+    # write access to the real home directory.
+    real_keychains = real_home / "Library" / "Keychains"
+    if real_keychains.is_dir():
+        lib_dir = home_dir / "Library"
+        lib_dir.mkdir(exist_ok=True)
+        (lib_dir / "Keychains").symlink_to(real_keychains)
+    src_agy = real_home / ".gemini" / "antigravity-cli"
+    for name in _SEEDED_HOME_FILES:
+        src = src_agy / name
+        if src.is_file():
+            dest = agy_dir / name
+            shutil.copy2(src, dest)
+            if name == "antigravity-oauth-token":
+                dest.chmod(0o600)
+    return gemini_dir.resolve()
+
+
+def _cleanup_home_dir(home_dir: Path) -> None:
+    """Remove the per-review isolated home (conversations + any seeded credentials)."""
+    keychains = home_dir / "Library" / "Keychains"
+    with contextlib.suppress(OSError):
+        if keychains.is_symlink():
+            keychains.unlink(missing_ok=True)
+    shutil.rmtree(home_dir, ignore_errors=True)
 
 
 @dataclass(slots=True)
 class _StreamState:
     """In-memory projection of the stream-json output (O(1) memory; raw events go to review.log)."""
 
-    conversation_id: str | None = None
     last_result: dict | None = None
 
     def observe(self, event: dict) -> None:
-        match event.get("event"):
-            case "init":
-                cid = _nonempty_str(event.get("conversation_id"))
-                if cid is not None:
-                    self.conversation_id = cid
-            case "result":
-                result = event.get("result")
-                nested: str | None = None
-                if isinstance(result, dict):
-                    self.last_result = result
-                    nested = _nonempty_str(result.get("conversation_id"))
-                cid = nested or _nonempty_str(event.get("conversation_id"))
-                if cid is not None:
-                    self.conversation_id = cid
+        if event.get("event") == "result" and isinstance(event.get("result"), dict):
+            self.last_result = event["result"]
 
 
 class AntigravityAdapter:
@@ -180,17 +193,28 @@ class AntigravityAdapter:
         effort = self._resolve_effort(thinking)
         agy_bin = self._resolve_binary()
         srt_bin = self._resolve_srt()
-        tmp_dir, settings_path = review_dirs(log_path)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        resolved_tmp = tmp_dir.resolve()
+        home_dir, tmp_dir, settings_path = review_dirs(log_path)
         writer = EventLogWriter(log_path, harness=self.name, model=model)
         state = _StreamState()
         try:
-            self._write_srt_settings(settings_path, resolved_tmp)
+            _cleanup_home_dir(home_dir)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            home_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            resolved_home = home_dir.resolve()
+            resolved_tmp = tmp_dir.resolve()
+            gemini_dir = _seed_home_dir(resolved_home)
+            self._write_srt_settings(settings_path, gemini_dir, resolved_tmp)
             with _schema_file(schema) as schema_path:
                 argv = self._argv(
-                    srt_bin, settings_path, agy_bin, schema_path, resolved_tmp, model, effort
+                    srt_bin,
+                    settings_path,
+                    agy_bin,
+                    schema_path,
+                    resolved_home,
+                    resolved_tmp,
+                    model,
+                    effort,
                 )
                 payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
                 async with asyncio.timeout(timeout):
@@ -229,8 +253,7 @@ class AntigravityAdapter:
             return out
         finally:
             writer.close()
-            if state.conversation_id:
-                await _cleanup_conversation(agy_bin, state.conversation_id)
+            _cleanup_home_dir(home_dir)
 
     async def run(
         self,
@@ -251,16 +274,19 @@ class AntigravityAdapter:
         settings_path: Path,
         agy_bin: str,
         schema_path: Path,
+        home_dir: Path,
         tmp_dir: Path,
         model: str,
         effort: str | None,
     ) -> list[str]:
-        # Set TMPDIR/TMP/TEMP on the inner `env` argv rather than srt's outer env (srt's mux
-        # Unix socket hits EINVAL under deep paths on macOS sandbox-exec).
+        # Set HOME/TMPDIR/TMP/TEMP on the inner `env` argv rather than srt's outer env (srt's
+        # mux Unix socket hits EINVAL under deep TMPDIR paths on macOS sandbox-exec).
         env_args = [
+            f"HOME={home_dir}",
             f"TMPDIR={tmp_dir}",
             f"TMP={tmp_dir}",
             f"TEMP={tmp_dir}",
+            "AGY_CLI_DISABLE_AUTO_UPDATE=true",
         ]
         if not os.environ.get("SSL_CERT_FILE") and _SYSTEM_SSL_CERT_FILE.is_file():
             env_args.append(f"SSL_CERT_FILE={_SYSTEM_SSL_CERT_FILE}")
@@ -288,33 +314,25 @@ class AntigravityAdapter:
             argv.extend(["--effort", effort])
         return argv
 
-    def _write_srt_settings(self, path: Path, tmp_dir: Path) -> None:
+    def _write_srt_settings(self, path: Path, gemini_dir: Path, tmp_dir: Path) -> None:
         agy_settings = load_settings().harness_settings.antigravity
-        agy_home = (Path.home() / ".gemini" / "antigravity-cli").resolve()
-        # Allow writes only under agy's state dir and this review's scratch dir; block agy's own
-        # config, OAuth token, builtin skills, and plugins. Do NOT deny `bin/`: agy writes
-        # `~/.gemini/antigravity-cli/bin/agentapi` when executing shell commands.
+        # Allow writes strictly to this review's isolated `.gemini/` and scratch dirs; neither
+        # the repo nor the user's real home is writable.
         payload = {
             "allowPty": True,
             "network": {
-                "allowedDomains": resolve_allowed_domains(agy_settings),
+                "allowedDomains": agy_settings.resolve(BUILTIN_ALLOWED_DOMAINS),
                 "deniedDomains": [],
                 "allowLocalBinding": True,
-                "allowAllUnixSockets": True,
             },
             "filesystem": {
                 "denyRead": [],
                 "allowRead": [],
                 "allowWrite": [
-                    str(agy_home) + "/",
+                    str(gemini_dir) + "/",
                     str(tmp_dir) + "/",
                 ],
-                "denyWrite": [
-                    str(agy_home / "settings.json"),
-                    str(agy_home / "antigravity-oauth-token"),
-                    str(agy_home / "builtin") + "/",
-                    str(agy_home / "plugins") + "/",
-                ],
+                "denyWrite": [],
             },
         }
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -411,37 +429,6 @@ def _schema_file(schema: dict) -> Iterator[Path]:
     finally:
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
-
-
-async def _cleanup_conversation(agy_bin: str, conversation_id: str) -> None:
-    """Best-effort, bounded deletion of THIS review's saved conversation dir."""
-    if ".." in conversation_id or not _VALID_CONV_ID.fullmatch(conversation_id):
-        return
-    proc: asyncio.subprocess.Process | None = None
-    try:
-        async with asyncio.timeout(_CLEANUP_TIMEOUT):
-            proc = await asyncio.create_subprocess_exec(
-                agy_bin,
-                "conversations",
-                "clean",
-                "--yes",
-                "--",
-                conversation_id,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            await proc.wait()
-    except Exception:  # noqa: BLE001 - best-effort cleanup must never mask the review outcome
-        pass
-    finally:
-        if proc is not None:
-            await kill_group(proc)
-
-
-def _nonempty_str(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
 
 
 def _as_int(value: object) -> int:

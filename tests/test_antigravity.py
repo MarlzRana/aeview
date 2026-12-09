@@ -8,14 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from aeview.config import AntigravityHarnessSettings, Settings
+from aeview.config import SandboxDomainSettings, Settings
 from aeview.harness import antigravity as agy_mod
 from aeview.harness import get_adapter, subproc
 from aeview.harness.antigravity import (
     BUILTIN_ALLOWED_DOMAINS,
     AntigravityAdapter,
-    _cleanup_conversation,
-    resolve_allowed_domains,
     review_dirs,
 )
 from aeview.harness.base import AUTH_PROBE_TIMEOUT, AdapterError
@@ -111,9 +109,6 @@ def spawn(aeview_home, monkeypatch):
         )
         if queue:
             return queue.pop(0)
-        # Default clean exit for trailing `agy conversations clean` calls when unqueued.
-        if len(argv_list) >= 3 and argv_list[1:3] == ["conversations", "clean"]:
-            return FakeProc(b"", returncode=0)
         raise AssertionError(f"spawn queue empty for argv={argv_list}")
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
@@ -154,14 +149,17 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
 
     run_call = calls[0]
     argv = run_call["argv"]
-    tmp_dir, srt_settings_path = review_dirs(log)
+    home_dir, tmp_dir, srt_settings_path = review_dirs(log)
+    resolved_home = home_dir.resolve()
     resolved_tmp = tmp_dir.resolve()
     assert argv[:5] == ["/bin/srt", "--settings", str(srt_settings_path), "--", "env"]
     agy_idx = argv.index("/bin/agy")
     env_assignments = argv[5:agy_idx]
+    assert f"HOME={resolved_home}" in env_assignments
     assert f"TMPDIR={resolved_tmp}" in env_assignments
     assert f"TMP={resolved_tmp}" in env_assignments
     assert f"TEMP={resolved_tmp}" in env_assignments
+    assert "AGY_CLI_DISABLE_AUTO_UPDATE=true" in env_assignments
 
     agy_argv = argv[agy_idx:]
     assert agy_argv[0] == "/bin/agy"
@@ -174,26 +172,19 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     assert run_call["kwargs"]["env"] is None
     assert run_call["kwargs"]["start_new_session"] is True
 
-    # Outer SRT sandbox settings: PTY + local binding + Google API domains + scoped write holes.
+    # Outer SRT sandbox settings: PTY + local binding + googleapis-only + isolated write holes.
     srt = run_call["srt_settings"]
     assert srt["allowPty"] is True
     assert srt["network"] == {
         "allowedDomains": list(BUILTIN_ALLOWED_DOMAINS),
         "deniedDomains": [],
         "allowLocalBinding": True,
-        "allowAllUnixSockets": True,
     }
-    agy_home = (Path.home() / ".gemini" / "antigravity-cli").resolve()
+    assert "allowAllUnixSockets" not in srt["network"]
     assert srt["filesystem"]["denyRead"] == []
     assert srt["filesystem"]["allowRead"] == []
-    assert srt["filesystem"]["allowWrite"] == [f"{agy_home}/", f"{resolved_tmp}/"]
-    assert srt["filesystem"]["denyWrite"] == [
-        str(agy_home / "settings.json"),
-        str(agy_home / "antigravity-oauth-token"),
-        f"{agy_home / 'builtin'}/",
-        f"{agy_home / 'plugins'}/",
-    ]
-    assert f"{agy_home / 'bin'}/" not in srt["filesystem"]["denyWrite"]
+    assert srt["filesystem"]["allowWrite"] == [f"{resolved_home / '.gemini'}/", f"{resolved_tmp}/"]
+    assert srt["filesystem"]["denyWrite"] == []
 
     # Inner agy session settings: allow read-only shell inside srt; deny writes/URLs/MCP.
     settings = json.loads(agy_argv[agy_argv.index("--settings") + 1])
@@ -221,31 +212,27 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     assert json.loads(raw_stdin) == {"event": "user", "message": {"content": prompt}}
     assert proc.stdin.closed is True
 
-    # Saved conversation was cleaned up after the run (directly via agy, outside srt).
-    assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "conv-123"]
+    # Isolated per-review home was cleaned up in finally (no unsandboxed subprocess invoked).
+    assert len(calls) == 1
+    assert not home_dir.exists()
 
 
-def test_resolve_allowed_domains_extra_and_only():
-    assert resolve_allowed_domains(AntigravityHarnessSettings()) == list(BUILTIN_ALLOWED_DOMAINS)
-    assert resolve_allowed_domains(
-        AntigravityHarnessSettings(
-            extra_sandbox_allowed_domains=["googleapis.com", "proxy.internal"]
-        )
-    ) == [*BUILTIN_ALLOWED_DOMAINS, "proxy.internal"]
-    assert resolve_allowed_domains(
-        AntigravityHarnessSettings(
-            extra_sandbox_allowed_domains=["ignored.internal"],
-            only_sandbox_allowed_domains=["only.internal"],
-        )
-    ) == ["only.internal"]
+def test_sandbox_domain_settings_resolve_extra_and_only():
+    assert SandboxDomainSettings().resolve(BUILTIN_ALLOWED_DOMAINS) == list(BUILTIN_ALLOWED_DOMAINS)
+    assert SandboxDomainSettings(
+        extra_sandbox_allowed_domains=["googleapis.com", "proxy.internal"]
+    ).resolve(BUILTIN_ALLOWED_DOMAINS) == [*BUILTIN_ALLOWED_DOMAINS, "proxy.internal"]
+    assert SandboxDomainSettings(
+        extra_sandbox_allowed_domains=["ignored.internal"],
+        only_sandbox_allowed_domains=["only.internal"],
+    ).resolve(BUILTIN_ALLOWED_DOMAINS) == ["only.internal"]
     assert (
-        resolve_allowed_domains(AntigravityHarnessSettings(only_sandbox_allowed_domains=[])) == []
+        SandboxDomainSettings(only_sandbox_allowed_domains=[]).resolve(BUILTIN_ALLOWED_DOMAINS)
+        == []
     )
 
 
-async def test_srt_settings_reads_harness_settings_and_wipes_stale_tmp(
-    spawn, aeview_home, tmp_path
-):
+async def test_srt_settings_honor_extra_and_only_and_wipe_stale_tmp(spawn, aeview_home, tmp_path):
     _, queue = spawn
     settings_file = aeview_home / "settings.json"
     settings_file.parent.mkdir(parents=True, exist_ok=True)
@@ -260,7 +247,7 @@ async def test_srt_settings_reads_harness_settings_and_wipes_stale_tmp(
         encoding="utf-8",
     )
     log = tmp_path / "inst" / "review.log"
-    tmp_dir, srt_settings_path = review_dirs(log)
+    _, tmp_dir, srt_settings_path = review_dirs(log)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     stale = tmp_dir / "leftover.txt"
     stale.write_text("stale", encoding="utf-8")
@@ -269,7 +256,78 @@ async def test_srt_settings_reads_harness_settings_and_wipes_stale_tmp(
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
     assert not stale.exists()
     srt = json.loads(srt_settings_path.read_text(encoding="utf-8"))
+    # Extra unions onto built-ins without dropping them.
+    assert set(BUILTIN_ALLOWED_DOMAINS) <= set(srt["network"]["allowedDomains"])
     assert "corp-gateway.internal" in srt["network"]["allowedDomains"]
+
+    # onlySandboxAllowedDomains: [] replaces built-ins with an empty allowlist (fail-closed).
+    settings_file.write_text(
+        json.dumps(
+            {
+                "harnessSettings": {
+                    "antigravity": {
+                        "extraSandboxAllowedDomains": ["ignored.internal"],
+                        "onlySandboxAllowedDomains": [],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    queue.append(_ok_proc())
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
+    srt_only = json.loads(srt_settings_path.read_text(encoding="utf-8"))
+    assert srt_only["network"]["allowedDomains"] == []
+
+
+async def test_isolated_home_seeds_minimal_files_excludes_settings_and_cleans_up(
+    aeview_home, monkeypatch, tmp_path
+):
+    real_home = aeview_home.parent
+    src_agy = real_home / ".gemini" / "antigravity-cli"
+    src_agy.mkdir(parents=True)
+    (src_agy / "installation_id").write_text("inst-1", encoding="utf-8")
+    (src_agy / "jetski_state.pbtxt").write_text("state", encoding="utf-8")
+    (src_agy / "antigravity-oauth-token").write_text("secret-token", encoding="utf-8")
+    (src_agy / "settings.json").write_text('{"permissions": {"allow": ["command(*)"]}}')
+    real_keychains = real_home / "Library" / "Keychains"
+    real_keychains.mkdir(parents=True)
+    keychain_file = real_keychains / "login.keychain-db"
+    keychain_file.write_text("kc", encoding="utf-8")
+
+    log = tmp_path / "inst" / "review.log"
+    home_dir, _, _ = review_dirs(log)
+    seen_during_run: dict[str, object] = {}
+
+    async def inspecting_exec(*_argv, **_kwargs):
+        seeded_agy = home_dir / ".gemini" / "antigravity-cli"
+        seen_during_run["files"] = sorted(p.name for p in seeded_agy.iterdir())
+        seen_during_run["token_mode"] = (
+            seeded_agy / "antigravity-oauth-token"
+        ).stat().st_mode & 0o777
+        kc_link = home_dir / "Library" / "Keychains"
+        seen_during_run["kc_is_symlink"] = kc_link.is_symlink()
+        seen_during_run["kc_target"] = kc_link.resolve()
+        return _ok_proc()
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", inspecting_exec)
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
+
+    out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
+    assert out.review.verdict == "approve"
+    # User's settings.json is deliberately NOT copied into the isolated home.
+    assert seen_during_run["files"] == [
+        "antigravity-oauth-token",
+        "installation_id",
+        "jetski_state.pbtxt",
+    ]
+    assert seen_during_run["token_mode"] == 0o600
+    assert seen_during_run["kc_is_symlink"] is True
+    assert seen_during_run["kc_target"] == real_keychains.resolve()
+    # Isolated home (and seeded secret) is deleted in finally; real Keychains is untouched.
+    assert not home_dir.exists()
+    assert keychain_file.exists()
 
 
 async def test_ssl_cert_file_injected_only_when_unset_and_system_bundle_exists(
@@ -290,14 +348,14 @@ async def test_ssl_cert_file_injected_only_when_unset_and_system_bundle_exists(
     monkeypatch.setenv("SSL_CERT_FILE", "/custom/ca.pem")
     queue.append(_ok_proc())
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "r2" / "review.log")
-    assert not any(arg.startswith("SSL_CERT_FILE=") for arg in calls[2]["argv"])
+    assert not any(arg.startswith("SSL_CERT_FILE=") for arg in calls[1]["argv"])
 
     # Unset SSL_CERT_FILE + missing bundle -> omitted.
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.setattr(agy_mod, "_SYSTEM_SSL_CERT_FILE", tmp_path / "missing.pem")
     queue.append(_ok_proc())
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "r3" / "review.log")
-    assert not any(arg.startswith("SSL_CERT_FILE=") for arg in calls[4]["argv"])
+    assert not any(arg.startswith("SSL_CERT_FILE=") for arg in calls[2]["argv"])
 
 
 def test_settings_parses_antigravity_harness_settings_camel_case():
@@ -346,14 +404,12 @@ async def test_stdin_is_fed_concurrently_with_stdout(spawn, tmp_path):
 async def test_default_and_none_thinking_omit_effort(spawn, tmp_path):
     calls, queue = spawn
     queue.append(_ok_proc())
-    queue.append(FakeProc(b""))  # clean
     queue.append(_ok_proc())
-    queue.append(FakeProc(b""))  # clean
 
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "l1", "default")
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "l2", None)
     assert "--effort" not in calls[0]["argv"]
-    assert "--effort" not in calls[2]["argv"]
+    assert "--effort" not in calls[1]["argv"]
 
 
 async def test_invalid_thinking_fails_fast_without_spawning(spawn, tmp_path):
@@ -364,7 +420,7 @@ async def test_invalid_thinking_fails_fast_without_spawning(spawn, tmp_path):
     assert calls == []
 
 
-async def test_binary_override_used_for_run_and_cleanup(spawn, monkeypatch, tmp_path):
+async def test_binary_override_used_inside_srt_argv(spawn, monkeypatch, tmp_path):
     calls, queue = spawn
     which_calls: list[str] = []
 
@@ -378,7 +434,7 @@ async def test_binary_override_used_for_run_and_cleanup(spawn, monkeypatch, tmp_
     assert which_calls == ["/opt/custom-agy", "srt"]
     assert calls[0]["argv"][0] == "srt"
     assert "/opt/custom-agy" in calls[0]["argv"]
-    assert calls[1]["argv"][0] == "/opt/custom-agy"
+    assert len(calls) == 1
 
 
 async def test_run_structured_accepts_dedup_schema(spawn, tmp_path):
@@ -549,6 +605,40 @@ async def test_result_status_error_with_structured_output_still_fails(spawn, tmp
     assert ei.value.transient is False
 
 
+@pytest.mark.parametrize(
+    ("result_body", "expected_detail"),
+    [
+        ({"status": "FAILED"}, "FAILED"),
+        ({}, "unknown error"),
+    ],
+)
+async def test_result_status_error_falls_back_to_status_string_and_unknown_error(
+    spawn, tmp_path, result_body, expected_detail
+):
+    _, queue = spawn
+    stream = _jsonl(_init_event(), {"event": "result", "result": result_body})
+    queue.append(FakeProc(stream, stderr=b"", returncode=0))
+    with pytest.raises(AdapterError, match=expected_detail) as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert ei.value.transient is False
+
+
+async def test_scratch_dir_oserror_is_normalized_and_logged(aeview_home, monkeypatch, tmp_path):
+    del aeview_home
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        agy_mod,
+        "_seed_home_dir",
+        lambda _home: (_ for _ in ()).throw(OSError("no space left on device")),
+    )
+    log = tmp_path / "inst" / "review.log"
+    with pytest.raises(AdapterError, match="no space left on device") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
+    assert ei.value.transient is False
+    lines = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert lines[-1]["kind"] == "error"
+
+
 async def test_last_result_event_wins_over_earlier_error(spawn, tmp_path):
     _, queue = spawn
     stream = _jsonl(
@@ -571,26 +661,21 @@ async def test_missing_result_event_is_non_transient(spawn, tmp_path):
 
 
 @pytest.mark.parametrize("bad_result", ["not-a-dict", None])
-async def test_non_dict_result_value_raises_no_result_event_and_cleans_init_conversation(
+async def test_non_dict_result_value_raises_no_result_event_and_cleans_home(
     spawn, tmp_path, bad_result
 ):
-    calls, queue = spawn
+    _, queue = spawn
     stream = _jsonl(
         _init_event("conv-init-only"),
         {"event": "result", "result": bad_result},
     )
     queue.append(FakeProc(stream, returncode=0))
+    log = tmp_path / "inst" / "review.log"
+    home_dir, _, _ = review_dirs(log)
     with pytest.raises(AdapterError, match="no result event") as ei:
-        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
     assert ei.value.transient is False
-    assert calls[1]["argv"] == [
-        "/bin/agy",
-        "conversations",
-        "clean",
-        "--yes",
-        "--",
-        "conv-init-only",
-    ]
+    assert not home_dir.exists()
 
 
 async def test_missing_structured_output_is_non_transient(spawn, tmp_path):
@@ -675,9 +760,8 @@ async def test_jsonl_reassembles_chunks_and_tolerates_non_json_lines(spawn, tmp_
 # --- timeout / cancellation / kill / cleanup ------------------------------------------
 
 
-async def test_timeout_fails_fast_and_cleans_up_conversation(aeview_home, monkeypatch, tmp_path):
+async def test_timeout_fails_fast_and_cleans_up_home_dir(aeview_home, monkeypatch, tmp_path):
     del aeview_home
-    calls: list[list[str]] = []
     seen_signals: list[int] = []
     init_bytes = _jsonl(_init_event("conv-timeout"))
 
@@ -691,12 +775,8 @@ async def test_timeout_fails_fast_and_cleans_up_conversation(aeview_home, monkey
 
     hang: _SlowProc | None = None
 
-    async def fake_exec(*argv, **_k):
+    async def fake_exec(*_argv, **_k):
         nonlocal hang
-        argv_list = list(argv)
-        calls.append(argv_list)
-        if len(argv_list) >= 3 and argv_list[1:3] == ["conversations", "clean"]:
-            return FakeProc(b"", returncode=0)
         hang = _SlowProc()
         return hang
 
@@ -712,23 +792,23 @@ async def test_timeout_fails_fast_and_cleans_up_conversation(aeview_home, monkey
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
 
-    log = tmp_path / "review.log"
+    log = tmp_path / "inst" / "review.log"
+    home_dir, _, _ = review_dirs(log)
     with pytest.raises(AdapterError, match="timed out") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log, timeout=0.05)
     assert ei.value.transient is False
     assert signal.SIGTERM in seen_signals
-    assert calls[-1] == ["/bin/agy", "conversations", "clean", "--yes", "--", "conv-timeout"]
+    assert not home_dir.exists()
     lines = [json.loads(ln) for ln in log.read_text().splitlines()]
     assert lines[-1]["kind"] == "error"
 
 
-async def test_cancelled_error_propagates_signals_group_and_cleans_up(
+async def test_cancelled_error_propagates_signals_group_and_cleans_up_home(
     aeview_home, monkeypatch, tmp_path
 ):
     del aeview_home
     started = asyncio.Event()
     seen_signals: list[int] = []
-    cleanup_calls: list[list[str]] = []
 
     class _Hang(FakeProc):
         def __init__(self) -> None:
@@ -741,12 +821,8 @@ async def test_cancelled_error_propagates_signals_group_and_cleans_up(
 
     hang: _Hang | None = None
 
-    async def fake_exec(*argv, **_k):
+    async def fake_exec(*_argv, **_k):
         nonlocal hang
-        argv_list = list(argv)
-        if len(argv_list) >= 3 and argv_list[1:3] == ["conversations", "clean"]:
-            cleanup_calls.append(argv_list)
-            return FakeProc(b"", returncode=0)
         hang = _Hang()
         return hang
 
@@ -762,152 +838,15 @@ async def test_cancelled_error_propagates_signals_group_and_cleans_up(
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
 
-    task = asyncio.create_task(
-        AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
-    )
+    log = tmp_path / "inst" / "review.log"
+    home_dir, _, _ = review_dirs(log)
+    task = asyncio.create_task(AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log))
     await started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert signal.SIGTERM in seen_signals
-    assert cleanup_calls == [["/bin/agy", "conversations", "clean", "--yes", "--", "conv-cancel"]]
-
-
-async def test_cleanup_ignores_invalid_ids_and_never_raises(monkeypatch):
-    called = False
-
-    async def boom_exec(*_a, **_k):
-        nonlocal called
-        called = True
-        raise OSError("clean failed")
-
-    monkeypatch.setattr("asyncio.create_subprocess_exec", boom_exec)
-    for bad in ("", "--all", "../other", "a/b", "a..b", "*", "conv id", ".hidden"):
-        await _cleanup_conversation("/bin/agy", bad)
-    assert called is False
-
-    # Valid id invokes clean; failures are suppressed.
-    await _cleanup_conversation("/bin/agy", "conv-123")
-    assert called is True
-
-
-async def test_cleanup_timeout_kills_hung_clean_subprocess(aeview_home, monkeypatch, tmp_path):
-    del aeview_home
-    clean_kwargs: list[dict] = []
-    clean_signals: list[int] = []
-
-    class _HungClean(FakeProc):
-        def __init__(self) -> None:
-            super().__init__(b"", returncode=None)
-            self.pid = 7777
-
-        async def wait(self) -> int:
-            await asyncio.sleep(10)
-            return self.returncode if self.returncode is not None else 0
-
-    hung: _HungClean | None = None
-
-    async def fake_exec(*argv, **kwargs):
-        nonlocal hung
-        if len(argv) >= 3 and list(argv[1:3]) == ["conversations", "clean"]:
-            clean_kwargs.append(kwargs)
-            hung = _HungClean()
-            return hung
-        return _ok_proc()
-
-    def fake_signal(pid, sig):
-        if pid != 7777:
-            return False
-        if sig == 0:
-            return hung is not None and hung.returncode is None
-        clean_signals.append(sig)
-        if hung is not None:
-            hung.returncode = -sig
-        return True
-
-    monkeypatch.setattr(agy_mod, "_CLEANUP_TIMEOUT", 0.02)
-    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
-    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(subproc, "signal_group", fake_signal)
-
-    out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
-    assert out.review.verdict == "approve"
-    assert clean_kwargs and clean_kwargs[0]["start_new_session"] is True
-    assert signal.SIGTERM in clean_signals
-
-
-async def test_non_lifecycle_event_conversation_id_is_ignored(spawn, tmp_path):
-    calls, queue = spawn
-    stream = _jsonl(
-        _init_event("real-conv-id"),
-        {"event": "step_update", "conversation_id": "../evil", "step_update": {}},
-        {"event": "custom", "conversation_id": "other-id"},
-        _result_event(conv_id="real-conv-id"),
-    )
-    queue.append(FakeProc(stream))
-    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
-    assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "real-conv-id"]
-
-
-@pytest.mark.parametrize(
-    ("events", "expected_id"),
-    [
-        (
-            [
-                _init_event("from-init"),
-                {"event": "result", "result": {"status": "SUCCESS", "structured_output": _REVIEW}},
-            ],
-            "from-init",
-        ),
-        (
-            [
-                {"event": "init", "init": {"model": "gemini-4-neon"}},
-                {
-                    "event": "result",
-                    "result": {
-                        "conversation_id": "from-nested-result",
-                        "status": "SUCCESS",
-                        "structured_output": _REVIEW,
-                    },
-                },
-            ],
-            "from-nested-result",
-        ),
-        (
-            [
-                {"event": "init", "init": {"model": "gemini-4-neon"}},
-                {
-                    "event": "result",
-                    "conversation_id": "from-top-result",
-                    "result": {"status": "SUCCESS", "structured_output": _REVIEW},
-                },
-            ],
-            "from-top-result",
-        ),
-        (
-            [
-                {"event": "init", "init": {"model": "gemini-4-neon"}},
-                {
-                    "event": "result",
-                    "conversation_id": "from-top-result",
-                    "result": {
-                        "conversation_id": "from-nested-result",
-                        "status": "SUCCESS",
-                        "structured_output": _REVIEW,
-                    },
-                },
-            ],
-            "from-nested-result",
-        ),
-    ],
-)
-async def test_cleanup_extracts_conversation_id_from_each_source(
-    spawn, tmp_path, events, expected_id
-):
-    calls, queue = spawn
-    queue.append(FakeProc(_jsonl(*events)))
-    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
-    assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", expected_id]
+    assert not home_dir.exists()
 
 
 async def test_non_string_or_missing_response_defaults_raw_to_empty(spawn, tmp_path):
@@ -1056,11 +995,11 @@ async def test_invoke_cancels_sibling_pipe_tasks_when_one_raises(spawn, tmp_path
     assert stderr_cancelled is True
 
 
-async def test_writer_closed_before_conversation_cleanup(aeview_home, monkeypatch, tmp_path):
+async def test_writer_closed_before_home_cleanup(aeview_home, monkeypatch, tmp_path):
     del aeview_home
-    cleanup_started = asyncio.Event()
     writer_closed_at_cleanup: list[bool] = []
     orig_writer_cls = agy_mod.EventLogWriter
+    orig_cleanup = agy_mod._cleanup_home_dir
 
     class _TrackingWriter(orig_writer_cls):
         def __init__(self, *a, **k) -> None:
@@ -1074,27 +1013,21 @@ async def test_writer_closed_before_conversation_cleanup(aeview_home, monkeypatc
 
     created_writers: list[_TrackingWriter] = []
 
-    async def slow_cleanup(_bin: str, _cid: str) -> None:
-        writer_closed_at_cleanup.append(created_writers[-1].was_closed)
-        cleanup_started.set()
-        await asyncio.sleep(30)
+    def tracking_cleanup(home_dir: Path) -> None:
+        if created_writers and created_writers[-1].was_closed:
+            writer_closed_at_cleanup.append(True)
+        orig_cleanup(home_dir)
 
     async def fake_exec(*_a, **_k):
         return _ok_proc()
 
     monkeypatch.setattr(agy_mod, "EventLogWriter", _TrackingWriter)
-    monkeypatch.setattr(agy_mod, "_cleanup_conversation", slow_cleanup)
+    monkeypatch.setattr(agy_mod, "_cleanup_home_dir", tracking_cleanup)
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
     monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
 
-    task = asyncio.create_task(
-        AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
-    )
-    await cleanup_started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "inst" / "log")
     assert writer_closed_at_cleanup == [True]
 
 

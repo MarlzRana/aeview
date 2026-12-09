@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from aeview.config import PiHarnessSettings, Settings
+from aeview.config import SandboxDomainSettings, Settings
 from aeview.harness import get_adapter
 from aeview.harness.base import AdapterError
 from aeview.harness.pi import (
@@ -75,11 +75,11 @@ def _ok_proc(payload: dict | None = None, *, usage: dict | None = None) -> FakeP
 
 
 def test_resolve_allowed_domains_default_is_builtin():
-    assert resolve_allowed_domains(PiHarnessSettings()) == list(BUILTIN_ALLOWED_DOMAINS)
+    assert resolve_allowed_domains(SandboxDomainSettings()) == list(BUILTIN_ALLOWED_DOMAINS)
 
 
 def test_resolve_allowed_domains_extra_unions():
-    s = PiHarnessSettings(extra_sandbox_allowed_domains=["my-proxy.internal", "api.x.ai"])
+    s = SandboxDomainSettings(extra_sandbox_allowed_domains=["my-proxy.internal", "api.x.ai"])
     out = resolve_allowed_domains(s)
     assert out[-1] == "my-proxy.internal"
     assert out.count("api.x.ai") == 1  # already in built-in; not duplicated
@@ -87,7 +87,7 @@ def test_resolve_allowed_domains_extra_unions():
 
 
 def test_resolve_allowed_domains_only_replaces_and_ignores_extra():
-    s = PiHarnessSettings(
+    s = SandboxDomainSettings(
         extra_sandbox_allowed_domains=["should-be-ignored.example"],
         only_sandbox_allowed_domains=["only.example"],
     )
@@ -95,7 +95,7 @@ def test_resolve_allowed_domains_only_replaces_and_ignores_extra():
 
 
 def test_resolve_allowed_domains_only_empty_is_no_network():
-    s = PiHarnessSettings(only_sandbox_allowed_domains=[])
+    s = SandboxDomainSettings(only_sandbox_allowed_domains=[])
     assert resolve_allowed_domains(s) == []
 
 
@@ -119,7 +119,7 @@ def test_pi_harness_settings_rejects_unknown_key():
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
-        PiHarnessSettings.model_validate({"notAField": 1})
+        SandboxDomainSettings.model_validate({"notAField": 1})
 
 
 # --- paths / isolation ----------------------------------------------------------------

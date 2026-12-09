@@ -71,19 +71,23 @@ class SandboxDomainSettings(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
     # SRT network allowlist overlays shared by SRT-wrapped CLI adapters (antigravity, pi).
-    # Resolution lives on each adapter (`resolve_allowed_domains`): a set `only` list *replaces*
-    # the built-in hosts (and extra is ignored); otherwise extra is unioned onto the built-in
-    # list. Empty `only: []` is valid and means no network — reviews then fail closed.
+    # A set `only` list *replaces* the built-in hosts (and extra is ignored); otherwise extra is
+    # unioned onto the built-in list. Empty `only: []` is valid and means no network — reviews
+    # then fail closed.
     extra_sandbox_allowed_domains: list[str] = Field(default_factory=list)
     only_sandbox_allowed_domains: list[str] | None = None
 
-
-class AntigravityHarnessSettings(SandboxDomainSettings):
-    pass
-
-
-class PiHarnessSettings(SandboxDomainSettings):
-    pass
+    def resolve(self, builtin: tuple[str, ...]) -> list[str]:
+        """`only` replaces `builtin` (and extra is ignored); otherwise extra unions onto it."""
+        if self.only_sandbox_allowed_domains is not None:
+            return list(self.only_sandbox_allowed_domains)
+        seen = set(builtin)
+        out = list(builtin)
+        for host in self.extra_sandbox_allowed_domains:
+            if host not in seen:
+                seen.add(host)
+                out.append(host)
+        return out
 
 
 class HarnessSettings(BaseModel):
@@ -91,8 +95,8 @@ class HarnessSettings(BaseModel):
     # doesn't break this increment. Per-harness models themselves stay extra="forbid".
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
 
-    antigravity: AntigravityHarnessSettings = Field(default_factory=AntigravityHarnessSettings)
-    pi: PiHarnessSettings = Field(default_factory=PiHarnessSettings)
+    antigravity: SandboxDomainSettings = Field(default_factory=SandboxDomainSettings)
+    pi: SandboxDomainSettings = Field(default_factory=SandboxDomainSettings)
 
 
 class Retention(BaseModel):

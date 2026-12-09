@@ -114,7 +114,7 @@ reads the manifest (liveness-adjusted) and renders progress; `--wait` polls to t
 purpose** — atomic per-review writes are what make a killed run survive + resumable. No SQLite/DB.
 
 **camelCase ↔ snake_case**: only `config.py` models (`Settings`/`Retention`/`HarnessInstance`/
-`HarnessSettings`/`SandboxDomainSettings`/`AntigravityHarnessSettings`/`PiHarnessSettings`) use
+`HarnessSettings`/`SandboxDomainSettings`) use
 `alias_generator=to_camel` + `populate_by_name=True` —
 that's the *user-facing* `settings.json` surface. Every `schema.py` model is snake_case
 (`extra="forbid"`); all run artifacts are snake_case. `HarnessSettings` is the one bag that uses
@@ -124,7 +124,7 @@ that's the *user-facing* `settings.json` surface. Every `schema.py` model is sna
 
 | harness | SDK | schemaSupport | read-only enforcement |
 |---|---|---|---|
-| `antigravity` | `agy` CLI + `srt` (PATH, not bundled) | `validated` (`--json-schema` validate-and-reprompt) | whole-process SRT wrap (`allowPty: true`, write hole = `~/.gemini/antigravity-cli/` minus `settings.json`/`antigravity-oauth-token`/`builtin/`/`plugins/` + review `agy-tmp/`) + session-only `--settings` (`toolPermission=always-proceed`, `permissions.deny` blocking `write_file`/`read_url`/`execute_url`/`mcp`) |
+| `antigravity` | `agy` CLI + `srt` (PATH, not bundled) | `validated` (`--json-schema` validate-and-reprompt) | whole-process SRT wrap (`allowPty: true`, `allowLocalBinding: true`, write hole = per-review `agy-home/.gemini/` + `agy-tmp/`, zero writes to real home) + session-only `--settings` (`toolPermission=always-proceed`, `permissions.deny` blocking `write_file`/`read_url`/`execute_url`/`mcp`) |
 | `claude-code` | `claude-agent-sdk` | `validated` (validate-and-reprompt) | OS sandbox (`denyWrite:["/"]`) + `permission_mode=dontAsk` + disallow Edit/Write |
 | `codex` | `openai-codex` | `constrained` (decoding, strict schema) | native `Sandbox.read_only` + `ApprovalMode.deny_all` |
 | `copilot` | `github-copilot-sdk` | `prompt` (schema embedded, re-prompt once) | deny-by-default permission handler (approve `read` only) |
@@ -136,7 +136,7 @@ cache on first use instead of bundling it. `antigravity` (`agy` + `srt`) and `pi
 `overrideHarnessBinaries.antigravity` / `overrideHarnessBinaries.pi` are their argv[0]. Every adapter
 normalizes *all* exceptions to `AdapterError` and tears down cleanly in `finally` (codex/copilot each
 run on an **isolated daemon thread + own event loop** to avoid pool starvation; copilot `delete_session`s
-and antigravity runs `agy conversations clean` to avoid on-disk session leaks). Adding a harness = one
+and antigravity removes its isolated per-review `agy-home/` to avoid on-disk session leaks). Adding a harness = one
 new adapter implementing the `base.py` Protocol; nothing else changes.
 
 ## Tech stack, tooling & commands

@@ -555,3 +555,47 @@ async def test_communicate_jsonl_does_not_signal_reaped_group_when_pipes_hit_eof
         writer.close()
 
     assert signaled == []
+
+
+async def test_communicate_jsonl_retrieves_sibling_exceptions_without_unhandled_warning(
+    spawn_subproc, tmp_path
+):
+    # When both stdout and stderr raise and finish before finally runs, gather only propagates
+    # the first exception; the all-done else-branch must retrieve the sibling exception so
+    # asyncio does not emit "Task exception was never retrieved".
+    import gc
+
+    class _ImmediateBoom:
+        def __init__(self, msg: str) -> None:
+            self._msg = msg
+
+        async def read(self, _n: int = -1) -> bytes:
+            raise RuntimeError(self._msg)
+
+    proc = FakeProc(b"")
+    proc.stdout = _ImmediateBoom("stdout boom")  # type: ignore[assignment]
+    proc.stderr = _ImmediateBoom("stderr boom")  # type: ignore[assignment]
+    spawn_subproc.append(proc)
+
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+    writer = EventLogWriter(tmp_path / "review.log", harness="test-cli", model="test-model")
+    try:
+        with pytest.raises(AdapterError, match="boom"):
+            await communicate_jsonl(
+                ["/bin/cli"],
+                cwd=tmp_path,
+                stdin_text="p\n",
+                writer=writer,
+                on_event=lambda _e: None,
+                label="test-cli",
+            )
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(prev_handler)
+        writer.close()
+
+    assert unhandled == []

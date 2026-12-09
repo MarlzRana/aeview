@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from shutil import which
 
-from ..config import PiHarnessSettings, load_settings
+from ..config import SandboxDomainSettings, load_settings
 from ..process import run_sync
 from ..schema import Usage
 from .base import (
@@ -69,19 +69,9 @@ _SYSTEM_PROMPT = (
 _SRT_BIN = "srt"
 
 
-def resolve_allowed_domains(settings: PiHarnessSettings) -> list[str]:
+def resolve_allowed_domains(settings: SandboxDomainSettings) -> list[str]:
     """`only` replaces the built-in list (and extra is ignored); otherwise extra unions on."""
-    if settings.only_sandbox_allowed_domains is not None:
-        return list(settings.only_sandbox_allowed_domains)
-    extra = settings.extra_sandbox_allowed_domains
-    # Preserve built-in order; append extras that aren't already present.
-    seen = set(BUILTIN_ALLOWED_DOMAINS)
-    out = list(BUILTIN_ALLOWED_DOMAINS)
-    for host in extra:
-        if host not in seen:
-            seen.add(host)
-            out.append(host)
-    return out
+    return settings.resolve(BUILTIN_ALLOWED_DOMAINS)
 
 
 def review_dirs(log_path: Path) -> tuple[Path, Path, Path, Path]:
