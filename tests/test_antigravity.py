@@ -165,11 +165,16 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     schema_path = Path(argv[argv.index("--json-schema") + 1])
     assert not schema_path.exists()
 
-    # Prompt sent as a single NDJSON line with special JSON characters properly escaped.
+    # Prompt sent as a single NDJSON line with special JSON characters properly escaped,
+    # followed by the antigravity tool-limits note so the model skips denied shell calls.
     raw_stdin = proc.stdin.written.decode("utf-8")
     assert raw_stdin.endswith("\n")
     assert raw_stdin.count("\n") == 1
-    assert json.loads(raw_stdin) == {"event": "user", "message": {"content": prompt}}
+    sent = json.loads(raw_stdin)
+    assert sent == {"event": "user", "message": {"content": prompt + agy_mod._HARNESS_TOOL_NOTE}}
+    content = sent["message"]["content"]
+    assert "`run_command`" in content
+    assert "`read_file`" in content
     assert proc.stdin.closed is True
 
     # Saved conversation was cleaned up after the run.

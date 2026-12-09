@@ -84,6 +84,17 @@ _CLEANUP_TIMEOUT = 10.0
 # Single-token allowlist for conversation IDs passed to `agy conversations clean --yes -- <id>`.
 _VALID_CONV_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
+# Appended to the stdin prompt at runtime (frozen prompt.md stays harness-agnostic).
+# Shared READ_ONLY_GUARD mentions rg and read-only git, which agy denies via command(*);
+# agy also exposes no standalone grep/find/list_dir tool, so tell the model up front.
+_HARNESS_TOOL_NOTE = (
+    "\n\n## Antigravity harness tool limits\n\n"
+    "In this session, `run_command` (shell, `rg`, `git`, `ls`) is disabled by policy, and no "
+    "search or directory-listing tool is available. `read_file` only opens exact file paths "
+    "(not directories). Do not call `run_command` or guess unverified file paths; use "
+    "`read_file` only on paths named in the diff, imports, or files you have already read."
+)
+
 
 @dataclass(slots=True)
 class _StreamState:
@@ -142,7 +153,12 @@ class AntigravityAdapter:
         try:
             with _schema_file(schema) as schema_path:
                 argv = self._argv(agy_bin, schema_path, model, effort)
-                payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+                payload = (
+                    json.dumps(
+                        {"event": "user", "message": {"content": prompt + _HARNESS_TOOL_NOTE}}
+                    )
+                    + "\n"
+                )
                 async with asyncio.timeout(timeout):
                     returncode, stderr_text = await communicate_jsonl(
                         argv,
