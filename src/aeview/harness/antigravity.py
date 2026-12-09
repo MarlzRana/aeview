@@ -92,7 +92,8 @@ _HARNESS_TOOL_NOTE = (
     "In this session, `run_command` (shell, `rg`, `git`, `ls`) is disabled by policy, and no "
     "search or directory-listing tool is available. `read_file` only opens exact file paths "
     "(not directories). Do not call `run_command` or guess unverified file paths; use "
-    "`read_file` only on paths named in the diff, imports, or files you have already read."
+    "`read_file` only on paths supplied in this prompt (including any frozen diff file or "
+    "reviewer resource references), in the diff, in imports, or in files you have already read."
 )
 
 

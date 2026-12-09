@@ -8,12 +8,15 @@ from pathlib import Path
 
 import pytest
 
+from aeview.bundle import Bundle
 from aeview.harness import antigravity as agy_mod
 from aeview.harness import get_adapter, subproc
 from aeview.harness.antigravity import AntigravityAdapter, _cleanup_conversation
 from aeview.harness.base import AUTH_PROBE_TIMEOUT, AdapterError
 from aeview.process import TIMED_OUT, ProcResult
-from aeview.schema import duplicate_groups_json_schema
+from aeview.prompt import compose_prompt
+from aeview.resolve import Reviewer
+from aeview.schema import ScopeSpec, duplicate_groups_json_schema
 from conftest import FakeByteStream, FakeProc, FakeSink
 
 _REVIEW = {"verdict": "approve", "summary": "ok", "findings": [], "next_steps": []}
@@ -179,6 +182,44 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
 
     # Saved conversation was cleaned up after the run.
     assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "conv-123"]
+
+
+async def test_self_collect_prompt_with_reviewer_reference_allows_prompt_supplied_paths(
+    spawn, tmp_path
+):
+    _, queue = spawn
+    proc = _ok_proc()
+    queue.append(proc)
+
+    reviewer_dir = tmp_path / ".aeview" / "reviewers" / "security"
+    reviewer = Reviewer(
+        name="security",
+        description="d",
+        body="Check against `references/checklist.md` before reporting findings.",
+        source=reviewer_dir,
+        harnesses=[],
+        harness_source="fallback",
+    )
+    bundle = Bundle(
+        mode="self-collect",
+        scope=ScopeSpec(type="branch", base="main"),
+        diff="diff --git a/app.py b/app.py\n+x\n",
+        summary=" app.py | 1 +\n",
+        inspect=["git diff main...HEAD"],
+        diff_bytes=300_000,
+    )
+    frozen_diff = tmp_path / "runs" / "r1" / "bundle" / "diff.patch"
+    composed = compose_prompt(reviewer, bundle, full_diff_path=frozen_diff)
+
+    out = await AntigravityAdapter().run(composed, "gemini-4-neon", tmp_path, tmp_path / "log")
+    assert out.review.verdict == "approve"
+    content = json.loads(proc.stdin.written.decode("utf-8"))["message"]["content"]
+    assert str(reviewer_dir) in content
+    assert "references/checklist.md" in content
+    assert str(frozen_diff) in content
+    assert "paths supplied in this prompt" in content
+    assert "frozen diff file" in content
+    assert "reviewer resource references" in content
 
 
 async def test_stdin_is_fed_concurrently_with_stdout(spawn, tmp_path):
