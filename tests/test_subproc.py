@@ -8,64 +8,16 @@ import sys
 import pytest
 
 from aeview.harness import subproc
+from aeview.harness.base import AdapterError
 from aeview.harness.eventlog import EventLogWriter
 from aeview.harness.subproc import communicate_jsonl, kill_group, read_jsonl
-
-
-class _Sink:
-    def __init__(self) -> None:
-        self.written = bytearray()
-        self.closed = False
-
-    def write(self, data: bytes) -> None:
-        self.written.extend(data)
-
-    async def drain(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self.closed = True
-
-    async def wait_closed(self) -> None:
-        return None
-
-
-class _ByteStream:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-        self._sent = False
-
-    async def read(self, _n: int = -1) -> bytes:
-        if self._sent:
-            return b""
-        self._sent = True
-        return self._data
-
-
-class _FakeProc:
-    def __init__(self, stdout: bytes, stderr: bytes = b"", returncode: int | None = 0) -> None:
-        self.stdin = _Sink()
-        self.stdout = _ByteStream(stdout)
-        self.stderr = _ByteStream(stderr)
-        self.returncode = returncode
-        self.pid = 5151
-        self.terminated = False
-        self.killed = False
-
-    def terminate(self) -> None:
-        self.terminated = True
-
-    def kill(self) -> None:
-        self.killed = True
-
-    async def wait(self) -> int:
-        return self.returncode if self.returncode is not None else 0
+from conftest import FakeByteStream, FakeProc, FakeSink
 
 
 @pytest.fixture
 def spawn_subproc(monkeypatch):
     """Replace create_subprocess_exec with a queue of canned processes."""
-    queue: list[_FakeProc] = []
+    queue: list[FakeProc] = []
 
     async def fake_exec(*_argv, **_kwargs):
         if not queue:
@@ -91,7 +43,7 @@ async def test_kill_sends_term_before_kill(monkeypatch):
             proc.returncode = -15
         return True
 
-    proc = _FakeProc(b"", returncode=None)
+    proc = FakeProc(b"", returncode=None)
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     await kill_group(proc)  # type: ignore[arg-type]
     assert seen == [signal.SIGTERM]
@@ -109,7 +61,7 @@ async def test_kill_escalates_when_term_is_ignored(monkeypatch):
     async def expire(_awaitable, timeout=None):
         raise TimeoutError
 
-    proc = _FakeProc(b"", returncode=None)
+    proc = FakeProc(b"", returncode=None)
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     monkeypatch.setattr(subproc.asyncio, "wait_for", expire)
     await kill_group(proc, grace=0.01)  # type: ignore[arg-type]
@@ -128,7 +80,7 @@ async def test_kill_escalates_on_cancelled_wait(monkeypatch):
     async def cancelled(_awaitable, timeout=None):
         raise asyncio.CancelledError
 
-    proc = _FakeProc(b"", returncode=None)
+    proc = FakeProc(b"", returncode=None)
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     monkeypatch.setattr(subproc.asyncio, "wait_for", cancelled)
     with pytest.raises(asyncio.CancelledError):
@@ -152,7 +104,7 @@ async def test_kill_escalates_when_parent_exits_on_term_but_child_survives(monke
             child_alive = False
         return True
 
-    proc = _FakeProc(b"", returncode=None)
+    proc = FakeProc(b"", returncode=None)
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
     assert seen == [signal.SIGTERM, signal.SIGKILL]
@@ -168,7 +120,7 @@ async def test_kill_skips_already_reaped_process(monkeypatch):
         called = True
         return True
 
-    proc = _FakeProc(b"", returncode=0)
+    proc = FakeProc(b"", returncode=0)
     monkeypatch.setattr(subproc, "signal_group", fail_signal)
     await kill_group(proc, grace=0.02)  # type: ignore[arg-type]
     assert called is False
@@ -192,7 +144,7 @@ async def test_kill_check_group_escalates_when_leader_already_reaped(monkeypatch
             child_alive = False
         return True
 
-    proc = _FakeProc(b"", returncode=0)
+    proc = FakeProc(b"", returncode=0)
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     await kill_group(proc, grace=0.02, check_group=True)  # type: ignore[arg-type]
     assert seen == [signal.SIGTERM, signal.SIGKILL]
@@ -222,7 +174,7 @@ async def test_kill_re_raises_cancelled_error_during_surviving_descendant_grace(
         sleeping.set()
         await orig_sleep(30)
 
-    proc = _FakeProc(b"", returncode=None)
+    proc = FakeProc(b"", returncode=None)
     monkeypatch.setattr(subproc, "signal_group", fake_signal)
     monkeypatch.setattr(subproc.asyncio, "sleep", slow_sleep)
 
@@ -240,7 +192,7 @@ async def test_kill_falls_back_to_terminate_and_kill_when_killpg_term_fails(monk
     # to SIGKILL + proc.kill().
     seen: list[int] = []
 
-    class _StubbornProc(_FakeProc):
+    class _StubbornProc(FakeProc):
         def __init__(self) -> None:
             super().__init__(b"", returncode=None)
             self.wait_done = asyncio.Event()
@@ -273,7 +225,7 @@ async def test_kill_reaps_already_vanished_group_without_sigkill(monkeypatch):
     waited = False
     seen: list[int] = []
 
-    class _JustExitedProc(_FakeProc):
+    class _JustExitedProc(FakeProc):
         def __init__(self) -> None:
             super().__init__(b"", returncode=None)
 
@@ -299,7 +251,7 @@ async def test_kill_reaps_already_vanished_group_without_sigkill(monkeypatch):
 async def test_kill_cancels_during_vanished_group_reap_and_preserves_error(monkeypatch):
     waiting = asyncio.Event()
 
-    class _SlowReapProc(_FakeProc):
+    class _SlowReapProc(FakeProc):
         def __init__(self) -> None:
             super().__init__(b"", returncode=None)
 
@@ -353,7 +305,7 @@ async def test_real_signal_group_contract():
 
 async def test_read_jsonl_tees_valid_non_dict_json_without_calling_on_event(tmp_path):
     raw = b'[1, 2]\n42\n"hello"\ntrue\n{"kind": "a"}\n{"kind": "b"}\n'
-    stream = _ByteStream(raw)
+    stream = FakeByteStream(raw)
     log = tmp_path / "review.log"
     writer = EventLogWriter(log, harness="test-cli", model="test-model")
     received: list[dict] = []
@@ -401,7 +353,7 @@ async def test_read_jsonl_handles_lines_over_64kib(tmp_path, trailing_newline):
 
 
 async def test_communicate_jsonl_does_not_swallow_cancel_after_child_exit(spawn_subproc, tmp_path):
-    class _CancelOnWait(_FakeProc):
+    class _CancelOnWait(FakeProc):
         async def wait(self) -> int:
             task = asyncio.current_task()
             assert task is not None
@@ -458,7 +410,7 @@ async def test_communicate_jsonl_propagates_cancel_during_pending_task_drain(
                 stderr_finished = True
                 raise
 
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
     proc.stdout = _BoomStdout()  # type: ignore[assignment]
     proc.stderr = _SlowCancelStderr()  # type: ignore[assignment]
     spawn_subproc.append(proc)
@@ -558,3 +510,48 @@ async def test_communicate_jsonl_kills_surviving_descendant_after_leader_exits(
         if captured:
             subproc.signal_group(captured[0].pid, signal.SIGKILL)
         writer.close()
+
+
+async def test_communicate_jsonl_does_not_signal_reaped_group_when_pipes_hit_eof_before_stdin_error(
+    monkeypatch, tmp_path
+):
+    # If stdout and stderr both hit EOF cleanly before stdin raises an unexpected error,
+    # communicate_jsonl must treat pipes as closed (check_group=False) so a reaped leader's
+    # PGID is not signaled.
+    class _FailingStdin(FakeSink):
+        async def drain(self) -> None:
+            # Yield twice so stdout/stderr reader tasks complete EOF before stdin fails.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            raise RuntimeError("stdin transport error")
+
+    proc = FakeProc(b'{"event": "done"}\n', returncode=0)
+    proc.stdin = _FailingStdin()
+
+    async def fake_exec(*_argv, **_kwargs):
+        return proc
+
+    signaled: list[tuple[int, int]] = []
+
+    def fail_if_signaled(pid: int, sig: int) -> bool:
+        signaled.append((pid, sig))
+        return True
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(subproc, "signal_group", fail_if_signaled)
+
+    writer = EventLogWriter(tmp_path / "review.log", harness="test-cli", model="test-model")
+    try:
+        with pytest.raises(AdapterError, match="stdin transport error"):
+            await communicate_jsonl(
+                ["/bin/cli"],
+                cwd=tmp_path,
+                stdin_text="p\n",
+                writer=writer,
+                on_event=lambda _e: None,
+                label="test-cli",
+            )
+    finally:
+        writer.close()
+
+    assert signaled == []

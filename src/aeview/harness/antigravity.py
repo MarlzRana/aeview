@@ -93,11 +93,20 @@ class _StreamState:
     last_result: dict | None = None
 
     def observe(self, event: dict) -> None:
-        cid = _extract_conversation_id(event)
-        if cid is not None:
-            self.conversation_id = cid
-        if event.get("event") == "result" and isinstance(event.get("result"), dict):
-            self.last_result = event["result"]
+        match event.get("event"):
+            case "init":
+                cid = _nonempty_str(event.get("conversation_id"))
+                if cid is not None:
+                    self.conversation_id = cid
+            case "result":
+                result = event.get("result")
+                nested: str | None = None
+                if isinstance(result, dict):
+                    self.last_result = result
+                    nested = _nonempty_str(result.get("conversation_id"))
+                cid = nested or _nonempty_str(event.get("conversation_id"))
+                if cid is not None:
+                    self.conversation_id = cid
 
 
 class AntigravityAdapter:
@@ -218,9 +227,9 @@ class AntigravityAdapter:
     def _interpret(
         self, result: dict | None, returncode: int, stderr_text: str
     ) -> StructuredOutput:
-        result_error = (
-            str(result["error"]).strip() if result is not None and result.get("error") else ""
-        )
+        result_error = ""
+        if result is not None and result.get("error"):
+            result_error = str(result["error"]).strip()
         if returncode != 0:
             detail = result_error or stderr_text.strip() or f"exit {returncode}"
             raise AdapterError(
@@ -285,15 +294,13 @@ def _write_schema_file(schema: dict) -> Path:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(schema, fh)
-    except OSError as exc:
+    except BaseException as exc:
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
-        raise AdapterError(
-            f"antigravity failed to write schema file: {exc}", transient=False
-        ) from exc
-    except BaseException:
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
+        if isinstance(exc, OSError):
+            raise AdapterError(
+                f"antigravity failed to write schema file: {exc}", transient=False
+            ) from exc
         raise
     return path
 
@@ -329,17 +336,6 @@ def _nonempty_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _extract_conversation_id(event: dict) -> str | None:
-    kind = event.get("event")
-    if kind == "init":
-        return _nonempty_str(event.get("conversation_id"))
-    if kind == "result":
-        result = event.get("result")
-        nested = _nonempty_str(result.get("conversation_id")) if isinstance(result, dict) else None
-        return nested or _nonempty_str(event.get("conversation_id"))
-    return None
-
-
 def _as_int(value: object) -> int:
     if isinstance(value, bool):
         return 0
@@ -347,7 +343,7 @@ def _as_int(value: object) -> int:
         return value
     if isinstance(value, (float, str)):
         try:
-            return int(value)
+            return int(float(value))
         except ValueError, OverflowError:
             return 0
     return 0

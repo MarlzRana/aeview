@@ -25,6 +25,10 @@ _GROUP_POLL_INTERVAL = 0.05
 _REAP_TIMEOUT = 2.0
 
 
+def _task_succeeded[T](task: asyncio.Task[T]) -> bool:
+    return task.done() and not task.cancelled() and task.exception() is None
+
+
 async def communicate_jsonl(
     argv: list[str],
     *,
@@ -62,12 +66,10 @@ async def communicate_jsonl(
     stderr_task = asyncio.create_task(proc.stderr.read())
     stdin_task = asyncio.create_task(feed_stdin(proc.stdin, stdin_text))
     io_tasks = (read_task, stderr_task, stdin_task)
-    pipes_eof = False
     try:
         # Feed stdin concurrently with the readers so a large inline diff (>64 KB pipe buffer)
         # cannot deadlock while the child writes opening JSONL events.
         _, stderr, _ = await asyncio.gather(read_task, stderr_task, stdin_task)
-        pipes_eof = True
         returncode = await proc.wait()
     except Exception as exc:  # noqa: BLE001 - normalize unexpected failures to AdapterError
         # CancelledError is a BaseException and is handled in the finally via kill_group.
@@ -77,6 +79,7 @@ async def communicate_jsonl(
         ) from exc
     finally:
         try:
+            pipes_eof = _task_succeeded(read_task) and _task_succeeded(stderr_task)
             await kill_group(proc, check_group=not pipes_eof)
         finally:
             if any(not task.done() for task in io_tasks):

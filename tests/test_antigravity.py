@@ -14,6 +14,7 @@ from aeview.harness.antigravity import AntigravityAdapter, _cleanup_conversation
 from aeview.harness.base import AUTH_PROBE_TIMEOUT, AdapterError
 from aeview.process import TIMED_OUT, ProcResult
 from aeview.schema import duplicate_groups_json_schema
+from conftest import FakeByteStream, FakeProc, FakeSink
 
 _REVIEW = {"verdict": "approve", "summary": "ok", "findings": [], "next_steps": []}
 _OMIT = object()
@@ -56,58 +57,6 @@ def _jsonl(*events: dict) -> bytes:
     return b"".join(json.dumps(e).encode() + b"\n" for e in events)
 
 
-class _Sink:
-    def __init__(self) -> None:
-        self.written = bytearray()
-        self.closed = False
-        self._wrote = asyncio.Event()
-
-    def write(self, data: bytes) -> None:
-        self.written.extend(data)
-        self._wrote.set()
-
-    async def drain(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self.closed = True
-
-    async def wait_closed(self) -> None:
-        return None
-
-
-class _ByteStream:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-        self._sent = False
-
-    async def read(self, _n: int = -1) -> bytes:
-        if self._sent:
-            return b""
-        self._sent = True
-        return self._data
-
-
-class _FakeProc:
-    def __init__(self, stdout: bytes, stderr: bytes = b"", returncode: int | None = 0) -> None:
-        self.stdin = _Sink()
-        self.stdout = _ByteStream(stdout)
-        self.stderr = _ByteStream(stderr)
-        self.returncode = returncode
-        self.pid = 5151
-        self.terminated = False
-        self.killed = False
-
-    def terminate(self) -> None:
-        self.terminated = True
-
-    def kill(self) -> None:
-        self.killed = True
-
-    async def wait(self) -> int:
-        return self.returncode if self.returncode is not None else 0
-
-
 def _ok_proc(
     payload: dict | None = _REVIEW,
     *,
@@ -115,8 +64,8 @@ def _ok_proc(
     usage: object = _OMIT,
     response: str = "reviewed",
     returncode: int = 0,
-) -> _FakeProc:
-    return _FakeProc(
+) -> FakeProc:
+    return FakeProc(
         _jsonl(
             _init_event(conv_id),
             {"event": "step_update", "step_update": {"step_index": 0, "state": "DONE"}},
@@ -130,7 +79,7 @@ def _ok_proc(
 def spawn(monkeypatch):
     """Replace create_subprocess_exec with a queue of canned processes; capture calls + schemas."""
     calls: list[dict] = []
-    queue: list[_FakeProc] = []
+    queue: list[FakeProc] = []
 
     async def fake_exec(*argv, **kwargs):
         argv_list = list(argv)
@@ -144,7 +93,7 @@ def spawn(monkeypatch):
             return queue.pop(0)
         # Default clean exit for trailing `agy conversations clean` calls when unqueued.
         if len(argv_list) >= 3 and argv_list[1:3] == ["conversations", "clean"]:
-            return _FakeProc(b"", returncode=0)
+            return FakeProc(b"", returncode=0)
         raise AssertionError(f"spawn queue empty for argv={argv_list}")
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
@@ -233,14 +182,14 @@ async def test_stdin_is_fed_concurrently_with_stdout(spawn, tmp_path):
     # event before yielding stdout and pin the PIPE spawn kwargs.
     calls, queue = spawn
     payload = _jsonl(_init_event(), _result_event())
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
 
-    class _WaitForStdin(_ByteStream):
+    class _WaitForStdin(FakeByteStream):
         def __init__(self) -> None:
             super().__init__(payload)
 
         async def read(self, _n: int = -1) -> bytes:
-            await proc.stdin._wrote.wait()
+            await proc.stdin.wrote.wait()
             return await super().read(_n)
 
     proc.stdout = _WaitForStdin()
@@ -258,9 +207,9 @@ async def test_stdin_is_fed_concurrently_with_stdout(spawn, tmp_path):
 async def test_default_and_none_thinking_omit_effort(spawn, tmp_path):
     calls, queue = spawn
     queue.append(_ok_proc())
-    queue.append(_FakeProc(b""))  # clean
+    queue.append(FakeProc(b""))  # clean
     queue.append(_ok_proc())
-    queue.append(_FakeProc(b""))  # clean
+    queue.append(FakeProc(b""))  # clean
 
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "l1", "default")
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "l2", None)
@@ -375,7 +324,7 @@ async def test_nonzero_exit_prefers_result_error_and_classifies_transient(spawn,
         _init_event("conv-err"),
         _result_event(None, status="ERROR", error="rate limit exceeded", conv_id="conv-err"),
     )
-    queue.append(_FakeProc(err_stream, stderr=b"generic stderr", returncode=1))
+    queue.append(FakeProc(err_stream, stderr=b"generic stderr", returncode=1))
     with pytest.raises(AdapterError, match="rate limit exceeded") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is True
@@ -391,7 +340,7 @@ async def test_nonzero_exit_beats_present_success_result(spawn, tmp_path):
 
 async def test_nonzero_exit_timed_out_code_is_fail_fast(spawn, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(b"", stderr=b"timed out waiting", returncode=TIMED_OUT))
+    queue.append(FakeProc(b"", stderr=b"timed out waiting", returncode=TIMED_OUT))
     with pytest.raises(AdapterError, match="timed out") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is False
@@ -399,7 +348,7 @@ async def test_nonzero_exit_timed_out_code_is_fail_fast(spawn, tmp_path):
 
 async def test_nonzero_exit_generic_is_non_transient_and_cleans_schema(spawn, tmp_path):
     calls, queue = spawn
-    queue.append(_FakeProc(b"", stderr=b"invalid model selection", returncode=1))
+    queue.append(FakeProc(b"", stderr=b"invalid model selection", returncode=1))
     with pytest.raises(AdapterError, match="invalid model selection") as ei:
         await AntigravityAdapter().run("p", "bad-model", tmp_path, tmp_path / "log")
     assert ei.value.transient is False
@@ -413,7 +362,7 @@ async def test_result_status_error_on_rc0_classifies_transient(spawn, tmp_path):
         _init_event(),
         _result_event(None, status="ERROR", error="service overloaded, try again"),
     )
-    queue.append(_FakeProc(stream, returncode=0))
+    queue.append(FakeProc(stream, returncode=0))
     with pytest.raises(AdapterError, match="overloaded") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is True
@@ -422,7 +371,7 @@ async def test_result_status_error_on_rc0_classifies_transient(spawn, tmp_path):
 async def test_result_status_error_on_rc0_falls_back_to_stderr(spawn, tmp_path):
     _, queue = spawn
     stream = _jsonl(_init_event(), _result_event(None, status="ERROR"))
-    queue.append(_FakeProc(stream, stderr=b"rate limit exceeded\n", returncode=0))
+    queue.append(FakeProc(stream, stderr=b"rate limit exceeded\n", returncode=0))
     with pytest.raises(AdapterError, match="rate limit exceeded") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is True
@@ -434,7 +383,7 @@ async def test_result_status_error_with_structured_output_still_fails(spawn, tmp
         _init_event(),
         _result_event(_REVIEW, status="ERROR", error="schema reprompt exhausted"),
     )
-    queue.append(_FakeProc(stream, returncode=0))
+    queue.append(FakeProc(stream, returncode=0))
     with pytest.raises(AdapterError, match="schema reprompt exhausted") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is False
@@ -447,7 +396,7 @@ async def test_last_result_event_wins_over_earlier_error(spawn, tmp_path):
         _result_event(None, status="ERROR", error="transient retry"),
         _result_event(_REVIEW, status="SUCCESS", response="final ok"),
     )
-    queue.append(_FakeProc(stream, returncode=0))
+    queue.append(FakeProc(stream, returncode=0))
     out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert out.review.verdict == "approve"
     assert out.raw == "final ok"
@@ -455,7 +404,7 @@ async def test_last_result_event_wins_over_earlier_error(spawn, tmp_path):
 
 async def test_missing_result_event_is_non_transient(spawn, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(_jsonl(_init_event()), returncode=0))
+    queue.append(FakeProc(_jsonl(_init_event()), returncode=0))
     with pytest.raises(AdapterError, match="no result event") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is False
@@ -463,7 +412,7 @@ async def test_missing_result_event_is_non_transient(spawn, tmp_path):
 
 async def test_missing_structured_output_is_non_transient(spawn, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(_jsonl(_init_event(), _result_event(None)), returncode=0))
+    queue.append(FakeProc(_jsonl(_init_event(), _result_event(None)), returncode=0))
     with pytest.raises(AdapterError, match="structured_output") as ei:
         await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert ei.value.transient is False
@@ -482,13 +431,13 @@ async def test_schema_invalid_structured_output_logs_error_and_fails(spawn, tmp_
 
 @pytest.mark.parametrize("exc_type", [BrokenPipeError, ConnectionResetError])
 async def test_broken_pipe_on_stdin_surfaces_child_exit(spawn, tmp_path, exc_type):
-    class _Broken(_Sink):
+    class _Broken(FakeSink):
         def write(self, data: bytes) -> None:
             del data
             raise exc_type("pipe closed")
 
     _, queue = spawn
-    proc = _FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1)
+    proc = FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1)
     proc.stdin = _Broken()
     queue.append(proc)
     with pytest.raises(AdapterError, match="rate limit") as ei:
@@ -502,7 +451,7 @@ async def test_unexpected_stream_error_is_normalized(spawn, tmp_path):
             raise RuntimeError("backend capacity exhausted")
 
     _, queue = spawn
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
     proc.stdout = _BoomStream()  # type: ignore[assignment]
     queue.append(proc)
     with pytest.raises(AdapterError, match="capacity") as ei:
@@ -525,7 +474,7 @@ async def test_jsonl_reassembles_chunks_and_tolerates_non_json_lines(spawn, tmp_
             return self._chunks.pop(0) if self._chunks else b""
 
     _, queue = spawn
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
     proc.stdout = _Chunked()  # type: ignore[assignment]
     queue.append(proc)
     log = tmp_path / "review.log"
@@ -548,7 +497,7 @@ async def test_timeout_fails_fast_and_cleans_up_conversation(monkeypatch, tmp_pa
     seen_signals: list[int] = []
     init_bytes = _jsonl(_init_event("conv-timeout"))
 
-    class _SlowProc(_FakeProc):
+    class _SlowProc(FakeProc):
         def __init__(self) -> None:
             super().__init__(init_bytes, returncode=None)
 
@@ -563,7 +512,7 @@ async def test_timeout_fails_fast_and_cleans_up_conversation(monkeypatch, tmp_pa
         argv_list = list(argv)
         calls.append(argv_list)
         if len(argv_list) >= 3 and argv_list[1:3] == ["conversations", "clean"]:
-            return _FakeProc(b"", returncode=0)
+            return FakeProc(b"", returncode=0)
         hang = _SlowProc()
         return hang
 
@@ -594,7 +543,7 @@ async def test_cancelled_error_propagates_signals_group_and_cleans_up(monkeypatc
     seen_signals: list[int] = []
     cleanup_calls: list[list[str]] = []
 
-    class _Hang(_FakeProc):
+    class _Hang(FakeProc):
         def __init__(self) -> None:
             super().__init__(_jsonl(_init_event("conv-cancel")), returncode=None)
 
@@ -610,7 +559,7 @@ async def test_cancelled_error_propagates_signals_group_and_cleans_up(monkeypatc
         argv_list = list(argv)
         if len(argv_list) >= 3 and argv_list[1:3] == ["conversations", "clean"]:
             cleanup_calls.append(argv_list)
-            return _FakeProc(b"", returncode=0)
+            return FakeProc(b"", returncode=0)
         hang = _Hang()
         return hang
 
@@ -659,7 +608,7 @@ async def test_cleanup_timeout_kills_hung_clean_subprocess(monkeypatch, tmp_path
     clean_kwargs: list[dict] = []
     clean_signals: list[int] = []
 
-    class _HungClean(_FakeProc):
+    class _HungClean(FakeProc):
         def __init__(self) -> None:
             super().__init__(b"", returncode=None)
             self.pid = 7777
@@ -707,7 +656,7 @@ async def test_non_lifecycle_event_conversation_id_is_ignored(spawn, tmp_path):
         {"event": "custom", "conversation_id": "other-id"},
         _result_event(conv_id="real-conv-id"),
     )
-    queue.append(_FakeProc(stream))
+    queue.append(FakeProc(stream))
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", "real-conv-id"]
 
@@ -747,13 +696,28 @@ async def test_non_lifecycle_event_conversation_id_is_ignored(spawn, tmp_path):
             ],
             "from-top-result",
         ),
+        (
+            [
+                {"event": "init", "init": {"model": "gemini-4-neon"}},
+                {
+                    "event": "result",
+                    "conversation_id": "from-top-result",
+                    "result": {
+                        "conversation_id": "from-nested-result",
+                        "status": "SUCCESS",
+                        "structured_output": _REVIEW,
+                    },
+                },
+            ],
+            "from-nested-result",
+        ),
     ],
 )
 async def test_cleanup_extracts_conversation_id_from_each_source(
     spawn, tmp_path, events, expected_id
 ):
     calls, queue = spawn
-    queue.append(_FakeProc(_jsonl(*events)))
+    queue.append(FakeProc(_jsonl(*events)))
     await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log")
     assert calls[1]["argv"] == ["/bin/agy", "conversations", "clean", "--yes", "--", expected_id]
 
@@ -772,7 +736,7 @@ async def test_non_string_or_missing_response_defaults_raw_to_empty(spawn, tmp_p
             },
         },
     )
-    queue.append(_FakeProc(non_str_stream))
+    queue.append(FakeProc(non_str_stream))
     out1 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log1")
     assert out1.raw == ""
 
@@ -787,7 +751,7 @@ async def test_non_string_or_missing_response_defaults_raw_to_empty(spawn, tmp_p
             },
         },
     )
-    queue.append(_FakeProc(missing_stream))
+    queue.append(FakeProc(missing_stream))
     out2 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log2")
     assert out2.raw == ""
 
@@ -800,6 +764,12 @@ async def test_usage_coerces_numeric_strings_and_floats(spawn, tmp_path):
     assert out.usage.input_tokens == 120
     assert out.usage.output_tokens == 35
     assert out.usage.cost_usd == 0.0
+
+    # Decimal strings (e.g. "35.0") also coerce cleanly instead of defaulting to 0.
+    queue.append(_ok_proc(usage={"input_tokens": "120.0", "output_tokens": "35.9"}))
+    out2 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log2")
+    assert out2.usage.input_tokens == 120
+    assert out2.usage.output_tokens == 35
 
 
 async def test_malformed_usage_fields_default_to_zero(spawn, tmp_path):
@@ -823,11 +793,16 @@ async def test_malformed_usage_fields_default_to_zero(spawn, tmp_path):
     assert out2.usage.input_tokens == 0
     assert out2.usage.output_tokens == 0
 
-    # Non-finite floats (Infinity -> OverflowError, NaN -> ValueError in int()) default to 0.
+    # Non-finite floats and strings (Infinity -> OverflowError, NaN -> ValueError) default to 0.
     queue.append(_ok_proc(usage={"input_tokens": float("inf"), "output_tokens": float("nan")}))
     out3 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log3")
     assert out3.usage.input_tokens == 0
     assert out3.usage.output_tokens == 0
+
+    queue.append(_ok_proc(usage={"input_tokens": "inf", "output_tokens": "nan"}))
+    out4 = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "log4")
+    assert out4.usage.input_tokens == 0
+    assert out4.usage.output_tokens == 0
 
 
 async def test_missing_or_non_dict_usage_falls_back_to_zeroed_usage(spawn, tmp_path):
@@ -882,7 +857,7 @@ async def test_invoke_cancels_sibling_pipe_tasks_when_one_raises(spawn, tmp_path
                 raise
 
     _, queue = spawn
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
     proc.stdout = _BoomStdout()  # type: ignore[assignment]
     proc.stderr = _HangingStderr()  # type: ignore[assignment]
     queue.append(proc)

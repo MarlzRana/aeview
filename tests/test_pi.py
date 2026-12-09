@@ -22,6 +22,7 @@ from aeview.harness.pi import (
 )
 from aeview.harness.prompt_schema import RETRY_SUFFIX
 from aeview.process import ProcResult
+from conftest import FakeByteStream, FakeProc, FakeSink
 
 _REVIEW = {"verdict": "approve", "summary": "ok", "findings": [], "next_steps": []}
 
@@ -41,72 +42,11 @@ def _message_end(
     return {"type": "message_end", "message": message}
 
 
-class _FakeProc:
-    """Minimal asyncio subprocess stand-in: stdin is a sink, stdout/stderr are byte streams."""
-
-    def __init__(self, stdout: bytes, stderr: bytes = b"", returncode: int = 0) -> None:
-        self.stdin = _Sink()
-        self.stdout = _ByteStream(stdout)
-        self.stderr = _ByteStream(stderr)
-        self.returncode = returncode
-        self.pid = 4242
-        self.killed = False
-        self.terminated = False
-        self.signals: list[str] = []
-
-    def terminate(self) -> None:
-        self.terminated = True
-        self.signals.append("term")
-        if self.returncode is None:
-            self.returncode = -15
-
-    def kill(self) -> None:
-        self.killed = True
-        self.signals.append("kill")
-        if self.returncode is None:
-            self.returncode = -9
-
-    async def wait(self) -> int:
-        return self.returncode if self.returncode is not None else 0
-
-
-class _Sink:
-    def __init__(self) -> None:
-        self.written = bytearray()
-        self.closed = False
-        self._wrote = asyncio.Event()
-
-    def write(self, data: bytes) -> None:
-        self.written.extend(data)
-        self._wrote.set()
-
-    async def drain(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self.closed = True
-
-    async def wait_closed(self) -> None:
-        return None
-
-
-class _ByteStream:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-        self._sent = False
-
-    async def read(self, _n: int = -1) -> bytes:
-        if self._sent:
-            return b""
-        self._sent = True
-        return self._data
-
-
 @pytest.fixture
 def spawn(monkeypatch):
     """Replace create_subprocess_exec with a queue of canned processes; capture argv."""
     calls: list[dict] = []
-    queue: list[_FakeProc] = []
+    queue: list[FakeProc] = []
 
     async def fake_exec(*argv, **kwargs):
         calls.append({"argv": list(argv), "kwargs": kwargs})
@@ -125,10 +65,10 @@ def _jsonl(*events: dict) -> bytes:
     return b"".join(json.dumps(e).encode() + b"\n" for e in events)
 
 
-def _ok_proc(payload: dict | None = None, *, usage: dict | None = None) -> _FakeProc:
+def _ok_proc(payload: dict | None = None, *, usage: dict | None = None) -> FakeProc:
     body = json.dumps(payload if payload is not None else _REVIEW)
     u = usage or {"input": 10, "output": 4, "cost": {"total": 0.02}}
-    return _FakeProc(_jsonl(_message_end(body, usage=u)))
+    return FakeProc(_jsonl(_message_end(body, usage=u)))
 
 
 # --- allowlist resolution -------------------------------------------------------------
@@ -387,7 +327,7 @@ def test_get_adapter_forwards_override():
 async def test_invalid_json_reprompts_once_same_session(spawn, aeview_home, tmp_path):
     calls, queue = spawn
     session_dir = tmp_path / "inst" / "pi-session"
-    first = _FakeProc(_jsonl(_message_end("not json")))
+    first = FakeProc(_jsonl(_message_end("not json")))
     orig_wait = first.wait
 
     async def plant_and_wait() -> int:
@@ -412,8 +352,8 @@ async def test_invalid_json_reprompts_once_same_session(spawn, aeview_home, tmp_
 
 async def test_two_invalid_answers_fail(spawn, aeview_home, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(_jsonl(_message_end("nope"))))
-    queue.append(_FakeProc(_jsonl(_message_end("still nope"))))
+    queue.append(FakeProc(_jsonl(_message_end("nope"))))
+    queue.append(FakeProc(_jsonl(_message_end("still nope"))))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError, match="matching the schema"):
@@ -436,7 +376,7 @@ async def test_schema_invalid_payload_reprompts(spawn, aeview_home, tmp_path):
 
 async def test_nonzero_exit_is_adapter_error(spawn, aeview_home, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(b"", stderr=b"auth failed", returncode=1))
+    queue.append(FakeProc(b"", stderr=b"auth failed", returncode=1))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError, match="exited 1") as ei:
@@ -446,7 +386,7 @@ async def test_nonzero_exit_is_adapter_error(spawn, aeview_home, tmp_path):
 
 async def test_rate_limit_exit_is_transient(spawn, aeview_home, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1))
+    queue.append(FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError) as ei:
@@ -456,7 +396,7 @@ async def test_rate_limit_exit_is_transient(spawn, aeview_home, tmp_path):
 
 async def test_stream_error_stop_reason(spawn, aeview_home, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(_jsonl(_message_end("x", stop="error", error="overloaded, try again"))))
+    queue.append(FakeProc(_jsonl(_message_end("x", stop="error", error="overloaded, try again"))))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError, match="overloaded") as ei:
@@ -470,14 +410,14 @@ async def test_stdin_is_fed_concurrently_with_stdout(spawn, aeview_home, tmp_pat
     calls, queue = spawn
     body = json.dumps(_REVIEW)
     payload = _jsonl(_message_end(body, usage={"input": 1, "output": 1}))
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
 
-    class _WaitForStdin(_ByteStream):
+    class _WaitForStdin(FakeByteStream):
         def __init__(self) -> None:
             super().__init__(payload)
 
         async def read(self, _n: int = -1) -> bytes:
-            await proc.stdin._wrote.wait()
+            await proc.stdin.wrote.wait()
             return await super().read(_n)
 
     proc.stdout = _WaitForStdin()
@@ -497,7 +437,7 @@ async def test_cancel_reaps_the_child(monkeypatch, aeview_home, tmp_path):
     started = asyncio.Event()
     seen: list = []
 
-    class _Hang(_FakeProc):
+    class _Hang(FakeProc):
         def __init__(self) -> None:
             super().__init__(b"", returncode=None)
 
@@ -556,7 +496,7 @@ async def test_seeded_auth_is_readonly_and_not_written_back(
 
 async def test_timeout_is_fail_fast(monkeypatch, aeview_home, tmp_path):
     async def hang_exec(*_a, **_k):
-        class P(_FakeProc):
+        class P(FakeProc):
             def __init__(self) -> None:
                 super().__init__(b"")
 
@@ -681,7 +621,7 @@ async def test_secrets_are_scrubbed_on_failure(spawn, aeview_home, tmp_path, mon
     (agent / "models.json").write_text("{}")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     _, queue = spawn
-    queue.append(_FakeProc(b"", stderr=b"auth failed", returncode=1))
+    queue.append(FakeProc(b"", stderr=b"auth failed", returncode=1))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError):
@@ -692,12 +632,13 @@ async def test_secrets_are_scrubbed_on_failure(spawn, aeview_home, tmp_path, mon
 
 
 async def test_broken_pipe_on_stdin_surfaces_child_exit(spawn, aeview_home, tmp_path):
-    class _Broken(_Sink):
-        def write(self, _data: bytes) -> None:
+    class _Broken(FakeSink):
+        def write(self, data: bytes) -> None:
+            del data
             raise BrokenPipeError("broken")
 
     _, queue = spawn
-    proc = _FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1)
+    proc = FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1)
     proc.stdin = _Broken()
     queue.append(proc)
     log = tmp_path / "inst" / "review.log"
@@ -711,8 +652,9 @@ async def test_jsonl_reassembles_across_reads_and_eof_without_newline(spawn, aev
     payload = _jsonl(_message_end(json.dumps(_REVIEW))).rstrip(b"\n")  # no trailing newline
     chunks = [payload[i : i + 7] for i in range(0, len(payload), 7)]
 
-    class _Chunked:
+    class _Chunked(FakeByteStream):
         def __init__(self) -> None:
+            super().__init__(b"")
             self._chunks = list(chunks)
 
         async def read(self, _n: int = -1) -> bytes:
@@ -721,7 +663,7 @@ async def test_jsonl_reassembles_across_reads_and_eof_without_newline(spawn, aev
             return self._chunks.pop(0)
 
     _, queue = spawn
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
     proc.stdout = _Chunked()
     queue.append(proc)
     log = tmp_path / "inst" / "review.log"
@@ -733,7 +675,7 @@ async def test_jsonl_reassembles_across_reads_and_eof_without_newline(spawn, aev
 async def test_non_json_stdout_is_teed_and_review_still_succeeds(spawn, aeview_home, tmp_path):
     _, queue = spawn
     banner = b"starting up\n"
-    queue.append(_FakeProc(banner + _jsonl(_message_end(json.dumps(_REVIEW)))))
+    queue.append(FakeProc(banner + _jsonl(_message_end(json.dumps(_REVIEW)))))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     out = await PiAdapter().run("p", "xai/grok-4.6", tmp_path, log)
