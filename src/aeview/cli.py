@@ -275,10 +275,10 @@ def run(
     if pr_target is not None:
         # Posted before the run dir exists: if GitHub won't take a comment, fail fast (like a
         # missing PR) rather than spend a whole panel with nowhere to post.
-        pr = plan.bundle.pr or ReviewedPr(target=pr_target)
-        if plan.bundle.pr is None:
+        if (pr := plan.bundle.pr) is None:
             # `_pr_snapshot` failed transiently while `resolve_pr_target` succeeded: record the
             # target with `head_sha=None` so live `--post-comments` still posts summary-only.
+            pr = ReviewedPr(target=pr_target)
             plan = replace(plan, bundle=replace(plan.bundle, pr=pr))
         try:
             progress = open_progress(pr_target, run_id, plan.roster, pr.head_sha, cwd)
@@ -1225,38 +1225,26 @@ def _load_postable_report(store: RunStore, rid: str, manifest: RunManifest) -> R
     return report
 
 
-def _require_unchanged_pr(
-    live: ReviewedPr, reviewed_head: str, reviewed_base: str, rid: str
-) -> None:
-    """Verify the live PR still matches the exact head commit and base branch that were reviewed."""
+def _pr_drift(live: ReviewedPr, recorded: ReviewedPr, rid: str) -> str | None:
+    """Return an error message if the live PR no longer matches the exact head commit and base
+    branch that were reviewed, or None if unchanged."""
     if live.head_sha is None:
-        typer.echo(
-            f"aeview: could not read the current head commit for PR #{live.target.number}",
-            err=True,
-        )
-        raise typer.Exit(EXIT_ERROR)
-    if live.head_sha != reviewed_head:
-        typer.echo(
+        return f"aeview: could not read the current head commit for PR #{live.target.number}"
+    if recorded.head_sha is not None and live.head_sha != recorded.head_sha:
+        return (
             f"aeview: PR #{live.target.number} has moved since run '{rid}' "
-            f"(reviewed {reviewed_head[:12]}, PR is now {live.head_sha[:12]}); "
-            "re-run `aeview run --scope pr` to review the current PR state",
-            err=True,
+            f"(reviewed {recorded.head_sha[:12]}, PR is now {live.head_sha[:12]}); "
+            "re-run `aeview run --scope pr` to review the current PR state"
         )
-        raise typer.Exit(EXIT_ERROR)
     if live.base_ref is None:
-        typer.echo(
-            f"aeview: could not read the current base branch for PR #{live.target.number}",
-            err=True,
-        )
-        raise typer.Exit(EXIT_ERROR)
-    if live.base_ref != reviewed_base:
-        typer.echo(
+        return f"aeview: could not read the current base branch for PR #{live.target.number}"
+    if recorded.base_ref is not None and live.base_ref != recorded.base_ref:
+        return (
             f"aeview: PR #{live.target.number} base branch changed since run '{rid}' "
-            f"(reviewed '{reviewed_base}', PR base is now '{live.base_ref}'); "
-            "re-run `aeview run --scope pr` to review the current PR state",
-            err=True,
+            f"(reviewed '{recorded.base_ref}', PR base is now '{live.base_ref}'); "
+            "re-run `aeview run --scope pr` to review the current PR state"
         )
-        raise typer.Exit(EXIT_ERROR)
+    return None
 
 
 def _claim_and_post(
@@ -1386,7 +1374,6 @@ def post_comments_cmd(
         )
         raise typer.Exit(EXIT_ERROR)
     reviewed_head = recorded_pr.head_sha
-    reviewed_base = recorded_pr.base_ref
 
     try:
         diff = store.read_bundle_diff()
@@ -1405,7 +1392,9 @@ def post_comments_cmd(
     except GitHubError as exc:
         typer.echo(f"aeview: {exc}", err=True)
         raise typer.Exit(EXIT_ERROR) from exc
-    _require_unchanged_pr(live, reviewed_head, reviewed_base, rid)
+    if (drift := _pr_drift(live, recorded_pr, rid)) is not None:
+        typer.echo(drift, err=True)
+        raise typer.Exit(EXIT_ERROR)
 
     if dry_run:
         reviews = {r.id: r for r in store.read_reviews()}

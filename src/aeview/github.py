@@ -35,6 +35,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from .process import ProcResult, run_sync
 from .report import report_verdict_label
@@ -408,17 +409,28 @@ def build_review(
 # --- posting --------------------------------------------------------------------------
 
 
+def _pr_hostname(target: PrTarget) -> str | None:
+    """Extract the GitHub host from `target.url` so `gh api --hostname` targets the exact host
+    the PR lives on (even when posting from another cwd or with a different GH_HOST)."""
+    return urlsplit(target.url).hostname or None
+
+
 def _gh_api(
     method: str,
     endpoint: str,
     payload: Mapping[str, object] | None,
     cwd: Path,
+    *,
+    hostname: str | None = None,
     timeout: float = _GH_TIMEOUT_S,
 ) -> ProcResult:
     # The JSON body is encoded here (the single JSON boundary) and piped on stdin, so a comments[]
     # array (which `-f` flags can't express) and large bodies both pass cleanly. Bounded by a
     # timeout so a stalled gh can't hang the CLI after the run already produced its report.
-    args = ["gh", "api", "--method", method, *_GH_API_HEADERS, endpoint]
+    args = ["gh", "api", "--method", method, *_GH_API_HEADERS]
+    if hostname is not None:
+        args += ["--hostname", hostname]
+    args.append(endpoint)
     if payload is None:
         return run_sync(args, cwd=cwd, timeout=timeout)
     return run_sync(
@@ -446,12 +458,14 @@ def post_review(
     """Post the merged report as one PR review. `head_sha` is the commit the reviewed diff was taken
     against — comments anchor to it. On API rejection, fall back to a single top-level comment with
     every finding so nothing is lost. Raises GitHubError only if both posts fail."""
+    host = _pr_hostname(target)
     built = build_review(report, run_id, diff, head_sha, roster=roster)
     res = _gh_api(
         "POST",
         f"repos/{target.owner}/{target.repo}/pulls/{target.number}/reviews",
         built.payload,
         cwd,
+        hostname=host,
     )
     if res.returncode == 0:
         return PostResult(
@@ -481,6 +495,7 @@ def post_review(
         f"repos/{target.owner}/{target.repo}/issues/{target.number}/comments",
         {"body": body},
         cwd,
+        hostname=host,
     )
     if cres.returncode != 0:
         # Same rule as the review POST: only a definite 4xx proves the fallback wasn't created.
@@ -603,6 +618,7 @@ def _edit_comment(target: PrTarget, comment_id: int, body: str, cwd: Path) -> Pr
         _comment_endpoint(target, comment_id),
         {"body": body},
         cwd,
+        hostname=_pr_hostname(target),
         timeout=_PROGRESS_TIMEOUT_S,
     )
 
@@ -611,7 +627,13 @@ def delete_comment(target: PrTarget, comment_id: int, cwd: Path) -> bool:
     """Remove an issue comment; True once it no longer shows: deleted, already gone (404), or — if
     GitHub refuses the delete (403) — hidden as outdated instead. A transient failure is False, so
     the next run's sweep retries."""
-    res = _gh_api("DELETE", _comment_endpoint(target, comment_id), None, cwd)
+    res = _gh_api(
+        "DELETE",
+        _comment_endpoint(target, comment_id),
+        None,
+        cwd,
+        hostname=_pr_hostname(target),
+    )
     if res.returncode == 0 or _NOT_FOUND.search(res.stderr):
         return True
     return bool(_FORBIDDEN.search(res.stderr)) and _hide_as_outdated(target, comment_id, cwd)
@@ -619,7 +641,8 @@ def delete_comment(target: PrTarget, comment_id: int, cwd: Path) -> bool:
 
 def _hide_as_outdated(target: PrTarget, comment_id: int, cwd: Path) -> bool:
     # Minimizing is GraphQL-only and keyed by node id, which the REST comment carries.
-    got = _gh_api("GET", _comment_endpoint(target, comment_id), None, cwd)
+    host = _pr_hostname(target)
+    got = _gh_api("GET", _comment_endpoint(target, comment_id), None, cwd, hostname=host)
     try:
         node_id = json.loads(got.stdout).get("node_id") if got.returncode == 0 else None
     except json.JSONDecodeError, AttributeError:
@@ -627,7 +650,7 @@ def _hide_as_outdated(target: PrTarget, comment_id: int, cwd: Path) -> bool:
     if not isinstance(node_id, str):
         return False
     payload = {"query": _HIDE_AS_OUTDATED, "variables": {"id": node_id}}
-    res = _gh_api("POST", "graphql", payload, cwd)
+    res = _gh_api("POST", "graphql", payload, cwd, hostname=host)
     try:
         hidden = json.loads(res.stdout)["data"]["minimizeComment"]["minimizedComment"]
     except json.JSONDecodeError, KeyError, TypeError:
@@ -723,6 +746,7 @@ def open_progress(
         f"repos/{target.owner}/{target.repo}/issues/{target.number}/comments",
         {"body": progress.body()},
         cwd,
+        hostname=_pr_hostname(target),
     )
     if res.returncode != 0:
         detail = res.stderr.strip() or f"gh exited {res.returncode}"

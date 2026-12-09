@@ -850,3 +850,25 @@ def test_fallback_comment_also_shows_the_reviewers_table(tmp_path, stub_gh, monk
     body = json.loads(cap.read_text())["body"]
     assert "could not attach inline comments" in body
     assert "| b | codex | gpt (high) | ✅ done · 0 findings |" in body
+
+
+def test_gh_api_pins_hostname_from_recorded_pr_url(tmp_path, monkeypatch):
+    # Enterprise / non-default PR URLs must pass `--hostname <host>` to `gh api` for posting and
+    # comment cleanup so changing GH_HOST or cwd cannot target a different host.
+    from aeview.github import delete_comment
+    from aeview.process import ProcResult
+
+    seen: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        seen.append(list(args))
+        return ProcResult(0, json.dumps({"html_url": "https://ghe.example.com/o/r/pull/7#r1"}), "")
+
+    monkeypatch.setattr(github, "run_sync", fake_run)
+    target = PrTarget.from_url(7, "https://ghe.example.com/o/r/pull/7")
+    post_review(target, _report([_finding(line=2)]), "run1", _DIFF, "sha9", tmp_path)
+    assert delete_comment(target, 9001, tmp_path) is True
+    assert len(seen) == 2
+    for argv in seen:
+        idx = argv.index("--hostname")
+        assert argv[idx + 1] == "ghe.example.com"

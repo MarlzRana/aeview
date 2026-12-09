@@ -157,7 +157,7 @@ def _sweep_abandoned_pruning() -> None:
                 continue
             with contextlib.suppress(OSError):
                 shutil.rmtree(child)
-        except BlockingIOError, OSError:
+        except OSError:  # busy lock (BlockingIOError) or unreadable
             continue
 
 

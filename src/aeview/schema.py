@@ -361,7 +361,7 @@ class PrPost(BaseModel):
 class RunManifest(BaseModel):
     """Orchestrator-owned, written to run.json. Run-level only, no per-review status."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     run_id: str
     created_at: str

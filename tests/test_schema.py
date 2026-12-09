@@ -186,3 +186,6 @@ def test_run_manifest_rejects_post_comments_without_pr_or_pr_post():
         pr_post=PrPost(),
     )
     assert ok.live_post is not None
+    # `validate_assignment=True` prevents in-place mutations from breaking the invariant.
+    with pytest.raises(ValidationError, match="invocation.post_comments"):
+        ok.pr_post = None

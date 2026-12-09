@@ -1988,3 +1988,28 @@ def test_locked_manifest_propagates_body_errors(aeview_home):
             cli._locked_manifest(store, store.run_id, locked="locked", gone="gone"),
         ):
             raise exc_cls("body boom")
+
+
+def test_post_comments_cmd_reports_vanished_run_during_lock(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch
+):
+    # If the run directory is pruned after `_load_manifest_or_exit` and before `_locked_manifest`
+    # acquires the lock, `_locked_manifest` translates `RunGoneError` to a clean exit-2 error with
+    # the exception detail rather than surfacing a raw traceback.
+    import shutil
+
+    from aeview import cli
+
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    real_resolve = cli.resolve_pr_state
+
+    def prune_during_pr_check(cwd, value, **kwargs):
+        res = real_resolve(cwd, value, **kwargs)
+        shutil.rmtree(store.dir)
+        return res
+
+    monkeypatch.setattr(cli, "resolve_pr_state", prune_during_pr_check)
+    res = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert res.exit_code == 2
+    assert "changed or vanished while checking PR state:" in res.stderr
+    assert "disappeared" in res.stderr

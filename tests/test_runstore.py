@@ -270,3 +270,29 @@ def test_prune_runs_recovers_abandoned_pruning_dirs(aeview_home):
     assert prune_runs(Retention(keep_last=10, ttl_days=30)) == []
     assert not active_locked.dir.exists()
     assert active_no_lock.dir.exists()
+
+
+def test_prune_runs_restores_dir_when_rmtree_fails(aeview_home, monkeypatch):
+    # If `shutil.rmtree` raises `OSError` after the staging rename, `prune_runs` must restore the
+    # original run dir, omit it from `removed`, and keep it visible to `list_manifests()`.
+    from aeview.runstore import list_manifests
+
+    store = RunStore.create(new_run_id())
+    store.write_manifest(
+        RunManifest(
+            run_id=store.run_id,
+            created_at="2020-01-01T00:00:00.000000Z",
+            overall="done",
+            invocation=Invocation(reviewers=["default"], scope=ScopeSpec(type="pr")),
+            roster=[],
+        )
+    )
+
+    def fail_rmtree(path):
+        assert path.name.startswith(".pruning-")
+        raise OSError("simulated delete failure")
+
+    monkeypatch.setattr("aeview.runstore.shutil.rmtree", fail_rmtree)
+    assert prune_runs(Retention(keep_last=0, ttl_days=1)) == []
+    assert store.dir.exists()
+    assert [m.run_id for m in list_manifests()] == [store.run_id]
