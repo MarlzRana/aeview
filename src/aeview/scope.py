@@ -463,17 +463,14 @@ def _resolve_pr(cwd: Path, value: str | None, capture_head: bool) -> ResolvedSco
 
     # Short-circuit the post-diff read when the pre-diff snapshot had no head SHA.
     after = _pr_snapshot(cwd, value) if before.head_sha else None
-    stable = after is not None and (before.head_sha, before.base_ref) == (
-        after.head_sha,
-        after.base_ref,
-    )
-    base = before.base_ref if (after is None or before.base_ref == after.base_ref) else None
+    head_stable = after is not None and after.head_sha == before.head_sha
+    base_stable = after is None or after.base_ref == before.base_ref
     pr = ReviewedPr(
         target=(after or before).target,
-        head_sha=before.head_sha if stable else None,
-        base_ref=base,
+        head_sha=before.head_sha if head_stable and base_stable else None,
+        base_ref=before.base_ref if base_stable else None,
     )
-    return _result("pr", base, diff, [], pr=pr, notice=notice)
+    return _result("pr", pr.base_ref, diff, [], pr=pr, notice=notice)
 
 
 def _await_push_and_notice(cwd: Path, value: str | None) -> str | None:

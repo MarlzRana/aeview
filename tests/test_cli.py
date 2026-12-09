@@ -1867,3 +1867,124 @@ def test_run_post_comments_rejects_mismatched_pr_target(
     )
     assert res.exit_code == 2
     assert "PR #99" in res.stderr and "PR #7" in res.stderr
+
+
+def test_run_post_comments_snapshot_failure_posts_summary_only(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # If scope `_pr_snapshot` fails transiently (`bundle.pr` is None) while `resolve_pr_target`
+    # succeeds, `run --post-comments` reconstructs `ReviewedPr(target=pr_target)` so manifest
+    # validation passes and the review posts summary-only (no `commit_id` or inline comments).
+    from aeview import scope
+    from aeview.schema import ReviewedPr
+
+    cap = tmp_path / "review.json"
+    monkeypatch.setenv("AEVIEW_GH_CAPTURE", str(cap))
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: None)
+    monkeypatch.chdir(git_repo)
+    res = CliRunner().invoke(
+        app, ["run", "--scope", "pr", "--reviewers", "default", "--post-comments"]
+    )
+    assert res.exit_code == 1
+    posted = json.loads(cap.read_text(encoding="utf-8"))
+    assert "commit_id" not in posted
+    assert not posted.get("comments")
+    assert "couldn't pin the exact reviewed commit" in posted["body"]
+    manifest = _only_run().read_manifest()
+    assert manifest.pr == ReviewedPr(
+        target=PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r"),
+        head_sha=None,
+        base_ref=None,
+    )
+    assert manifest.pr_post is not None and manifest.pr_post.review_url
+
+
+def test_run_post_comments_unpinned_head_posts_summary_only(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # When a push moves the PR head mid-fetch, `bundle.pr.head_sha` is dropped to None; live
+    # `--post-comments` must still publish a summary-only review with no `commit_id` or inline
+    # comments rather than aborting or substituting a live SHA.
+    from aeview import scope
+    from aeview.schema import ReviewedPr
+
+    target = PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r")
+    snaps = iter(
+        [
+            ReviewedPr(target=target, head_sha="sha_before", base_ref="main"),
+            ReviewedPr(target=target, head_sha="sha_after", base_ref="main"),
+        ]
+    )
+    cap = tmp_path / "review.json"
+    monkeypatch.setenv("AEVIEW_GH_CAPTURE", str(cap))
+    monkeypatch.setattr(scope, "_pr_snapshot", lambda cwd, value: next(snaps))
+    monkeypatch.chdir(git_repo)
+    res = CliRunner().invoke(
+        app, ["run", "--scope", "pr", "--reviewers", "default", "--post-comments"]
+    )
+    assert res.exit_code == 1
+    posted = json.loads(cap.read_text(encoding="utf-8"))
+    assert "commit_id" not in posted
+    assert not posted.get("comments")
+    assert "couldn't pin the exact reviewed commit" in posted["body"]
+    manifest = _only_run().read_manifest()
+    assert manifest.pr == ReviewedPr(target=target, head_sha=None, base_ref="main")
+    assert manifest.pr_post is not None and manifest.pr_post.review_url
+
+
+def test_post_comments_cmd_rejects_missing_recorded_base_ref(
+    aeview_home, git_repo, stub_claude, stub_gh, monkeypatch, tmp_path
+):
+    # A run without a recorded base branch (e.g. a migrated pre-0.0.16 explicit-number PR run
+    # whose `scope.base` was None) cannot prove the PR wasn't retargeted, so `post-comments`
+    # refuses to post even when `head_sha` matches.
+    store = _run_pr_without_posting(git_repo, monkeypatch)
+    raw = json.loads((store.dir / "run.json").read_text(encoding="utf-8"))
+    raw["invocation"]["scope"]["base"] = None
+    raw["invocation"].pop("post_comments", None)
+    raw.pop("pr", None)
+    raw["pr_post"] = {
+        "target": {
+            "number": 7,
+            "url": "https://github.com/o/r/pull/7",
+            "owner": "o",
+            "repo": "r",
+        },
+        "head_sha": "deadbeefcafe",
+        "progress_comment_id": None,
+        "review_attempted": False,
+        "review_url": None,
+    }
+    (store.dir / "run.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    log = tmp_path / "gh.jsonl"
+    monkeypatch.setenv("AEVIEW_GH_LOG", str(log))
+    res = CliRunner().invoke(app, ["post-comments", store.run_id])
+    assert res.exit_code == 2
+    assert "no recorded PR base branch" in res.stderr
+    assert "re-run" in res.stderr
+    assert not log.exists()
+
+
+def test_locked_manifest_propagates_body_errors(aeview_home):
+    # `_locked_manifest` must only translate lock/read errors; exceptions raised inside the
+    # caller's `with` body must propagate unchanged rather than turning into exit-2 messages.
+    from aeview import cli
+    from aeview.runstore import RunGoneError, RunLockedError, new_run_id
+
+    store = RunStore.create(new_run_id())
+    store.write_manifest(
+        RunManifest(
+            run_id=store.run_id,
+            created_at="2026-01-01T00:00:00.000000Z",
+            overall="done",
+            invocation=Invocation(reviewers=["default"], scope=ScopeSpec(type="pr")),
+            roster=[],
+        )
+    )
+    for exc_cls in (RunLockedError, RunGoneError):
+        with (
+            pytest.raises(exc_cls, match="body boom"),
+            cli._locked_manifest(store, store.run_id, locked="locked", gone="gone"),
+        ):
+            raise exc_cls("body boom")

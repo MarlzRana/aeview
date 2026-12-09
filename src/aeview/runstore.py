@@ -107,6 +107,25 @@ def latest_run_id() -> str | None:
 _PRUNING_PREFIX = ".pruning-"
 
 
+@contextlib.contextmanager
+def _flock_verified(path: Path, *, create: bool) -> Iterator[None]:
+    """Acquire a non-blocking exclusive flock on `path` and verify its inode still matches.
+
+    When `create=False`, opens `"r+"` so a missing lock file raises `FileNotFoundError` without
+    recreating it. Raises `BlockingIOError` when busy, or `FileNotFoundError` if the file is
+    missing or was unlinked/replaced between `open()` and `flock()`. Exceptions raised by the
+    caller's `with` body propagate unchanged."""
+    with contextlib.ExitStack() as stack:
+        fh = stack.enter_context(path.open("a+" if create else "r+"))
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stack.callback(fcntl.flock, fh.fileno(), fcntl.LOCK_UN)
+        st_path = os.stat(path)
+        st_fd = os.fstat(fh.fileno())
+        if (st_path.st_dev, st_path.st_ino) != (st_fd.st_dev, st_fd.st_ino):
+            raise FileNotFoundError(str(path))
+        yield
+
+
 def _pruning_owner_pid(name: str) -> int | None:
     """Parse `<pid>` from `.pruning-<pid>-<run-id>`, or None if malformed."""
     rest = name.removeprefix(_PRUNING_PREFIX)
@@ -130,35 +149,16 @@ def _sweep_abandoned_pruning() -> None:
             continue
         lock_path = child / ".lock"
         try:
-            fd = os.open(lock_path, os.O_RDWR)
+            with _flock_verified(lock_path, create=False), contextlib.suppress(OSError):
+                shutil.rmtree(child)
         except FileNotFoundError:
             pid = _pruning_owner_pid(child.name)
             if pid is not None and pid_alive(pid):
                 continue
             with contextlib.suppress(OSError):
                 shutil.rmtree(child)
+        except BlockingIOError, OSError:
             continue
-        except OSError:
-            continue
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            try:
-                st_path = os.stat(lock_path)
-                st_fd = os.fstat(fd)
-            except FileNotFoundError:
-                continue
-            if (st_path.st_dev, st_path.st_ino) != (st_fd.st_dev, st_fd.st_ino):
-                continue
-            with contextlib.suppress(OSError):
-                shutil.rmtree(child)
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def prune_runs(retention: Retention) -> list[str]:
@@ -326,28 +326,15 @@ class RunStore:
         lock file is intentionally left in place to avoid the flock-unlink inode race;
         `prune_runs` removes it with the run directory. Errors raised inside the `with` body
         propagate unchanged."""
-        lock_path = self.dir / ".lock"
         with contextlib.ExitStack() as stack:
             try:
-                fh = stack.enter_context(lock_path.open("a+"))
+                stack.enter_context(_flock_verified(self.dir / ".lock", create=True))
             except FileNotFoundError as exc:
                 raise RunGoneError(f"run '{self.run_id}' disappeared") from exc
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RunLockedError(
                     f"run '{self.run_id}' is already being modified by another process"
                 ) from exc
-            stack.callback(fcntl.flock, fh.fileno(), fcntl.LOCK_UN)
-            # Confirm the locked fd still corresponds to `self.dir / ".lock"`: if `prune_runs`
-            # renamed/removed the run directory between `open()` and `flock()`, fail as gone.
-            try:
-                st_path = os.stat(lock_path)
-                st_fd = os.fstat(fh.fileno())
-            except FileNotFoundError as exc:
-                raise RunGoneError(f"run '{self.run_id}' disappeared") from exc
-            if (st_path.st_dev, st_path.st_ino) != (st_fd.st_dev, st_fd.st_ino):
-                raise RunGoneError(f"run '{self.run_id}' disappeared")
             yield
 
     def write_manifest(self, manifest: RunManifest) -> None:

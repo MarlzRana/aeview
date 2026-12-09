@@ -275,17 +275,17 @@ def run(
     if pr_target is not None:
         # Posted before the run dir exists: if GitHub won't take a comment, fail fast (like a
         # missing PR) rather than spend a whole panel with nowhere to post.
-        head_sha = plan.bundle.pr.head_sha if plan.bundle.pr is not None else None
+        pr = plan.bundle.pr or ReviewedPr(target=pr_target)
+        if plan.bundle.pr is None:
+            # `_pr_snapshot` failed transiently while `resolve_pr_target` succeeded: record the
+            # target with `head_sha=None` so live `--post-comments` still posts summary-only.
+            plan = replace(plan, bundle=replace(plan.bundle, pr=pr))
         try:
-            progress = open_progress(pr_target, run_id, plan.roster, head_sha, cwd)
+            progress = open_progress(pr_target, run_id, plan.roster, pr.head_sha, cwd)
         except GitHubError as exc:
             typer.echo(f"aeview: {exc}", err=True)
             raise typer.Exit(EXIT_ERROR) from exc
         typer.echo(f"aeview: posted a live progress comment to PR #{pr_target.number}", err=True)
-        if plan.bundle.pr is None:
-            # `_pr_snapshot` failed transiently while `resolve_pr_target` succeeded: record the
-            # target with `head_sha=None` so live `--post-comments` still posts summary-only.
-            plan = replace(plan, bundle=replace(plan.bundle, pr=ReviewedPr(target=pr_target)))
         pr_post = PrPost(progress_comment_id=progress.comment_id)
     try:
         report = asyncio.run(_execute(plan, settings, cwd, run_id, pr_post, progress))
@@ -965,22 +965,21 @@ def _locked_manifest(
     gone_detail: bool = False,
 ) -> Iterator[RunManifest]:
     """Acquire a run's exclusive lock and yield its freshly read manifest (with dir-authoritative
-    `run_id`), translating lock contention and vanished/corrupt manifests to clean exit-2 errors."""
-    try:
-        with store.lock():
-            try:
-                manifest = store.read_manifest()
-            except (OSError, ValueError) as exc:
-                raise RunGoneError(str(exc)) from exc
-            manifest.run_id = rid
-            yield manifest
-    except RunLockedError as exc:
-        typer.echo(locked, err=True)
-        raise typer.Exit(EXIT_ERROR) from exc
-    except RunGoneError as exc:
-        detail = f": {exc}" if gone_detail and str(exc) else ""
-        typer.echo(f"{gone}{detail}", err=True)
-        raise typer.Exit(EXIT_ERROR) from exc
+    `run_id`), translating lock contention and vanished/corrupt manifests to clean exit-2 errors.
+    Exceptions raised inside the caller's `with` body propagate unchanged."""
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(store.lock())
+            manifest = store.read_manifest()
+        except RunLockedError as exc:
+            typer.echo(locked, err=True)
+            raise typer.Exit(EXIT_ERROR) from exc
+        except (RunGoneError, OSError, ValueError) as exc:
+            detail = f": {exc}" if gone_detail and str(exc) else ""
+            typer.echo(f"{gone}{detail}", err=True)
+            raise typer.Exit(EXIT_ERROR) from exc
+        manifest.run_id = rid
+        yield manifest
 
 
 def _finish_complete_run_on_resume(
@@ -1017,7 +1016,10 @@ def _claim_for_resume(store: RunStore, rid: str, json_out: bool) -> _ResumeClaim
     with _locked_manifest(
         store,
         rid,
-        locked=f"aeview: run '{rid}' is still running; wait for it or kill it before resuming",
+        locked=(
+            f"aeview: run '{rid}' is being modified by another aeview process "
+            "(resume/post-comments/prune); try again shortly"
+        ),
         gone=f"aeview: run '{rid}' not found",
     ) as manifest:
         if effective_overall(manifest) == "running":
@@ -1224,7 +1226,7 @@ def _load_postable_report(store: RunStore, rid: str, manifest: RunManifest) -> R
 
 
 def _require_unchanged_pr(
-    live: ReviewedPr, reviewed_head: str, reviewed_base: str | None, rid: str
+    live: ReviewedPr, reviewed_head: str, reviewed_base: str, rid: str
 ) -> None:
     """Verify the live PR still matches the exact head commit and base branch that were reviewed."""
     if live.head_sha is None:
@@ -1241,8 +1243,6 @@ def _require_unchanged_pr(
             err=True,
         )
         raise typer.Exit(EXIT_ERROR)
-    if reviewed_base is None:
-        return
     if live.base_ref is None:
         typer.echo(
             f"aeview: could not read the current base branch for PR #{live.target.number}",
@@ -1378,7 +1378,15 @@ def post_comments_cmd(
             err=True,
         )
         raise typer.Exit(EXIT_ERROR)
+    if recorded_pr.base_ref is None:
+        typer.echo(
+            f"aeview: run '{rid}' has no recorded PR base branch (cannot verify PR is unchanged); "
+            "re-run with `aeview run --scope pr`",
+            err=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
     reviewed_head = recorded_pr.head_sha
+    reviewed_base = recorded_pr.base_ref
 
     try:
         diff = store.read_bundle_diff()
@@ -1397,7 +1405,7 @@ def post_comments_cmd(
     except GitHubError as exc:
         typer.echo(f"aeview: {exc}", err=True)
         raise typer.Exit(EXIT_ERROR) from exc
-    _require_unchanged_pr(live, reviewed_head, recorded_pr.base_ref, rid)
+    _require_unchanged_pr(live, reviewed_head, reviewed_base, rid)
 
     if dry_run:
         reviews = {r.id: r for r in store.read_reviews()}
