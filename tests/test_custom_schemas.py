@@ -20,6 +20,7 @@ from aeview.config import HarnessInstance, Settings
 from aeview.dedup import DedupOutcome
 from aeview.fanout import fan_out
 from aeview.github import _finding_md
+from aeview.harness.antigravity import AntigravityAdapter
 from aeview.harness.base import HarnessOutput, StructuredOutput
 from aeview.harness.claude_code import ClaudeCodeAdapter
 from aeview.harness.codex import CodexAdapter
@@ -387,7 +388,8 @@ def test_review_schema_freeze_round_trips(aeview_home):
 
 
 @pytest.mark.parametrize(
-    "adapter_cls", [ClaudeCodeAdapter, CodexAdapter, CopilotAdapter, PiAdapter]
+    "adapter_cls",
+    [AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CopilotAdapter, PiAdapter],
 )
 async def test_adapter_run_delivers_custom_schema_and_builds_carrier(
     adapter_cls, tmp_path, monkeypatch

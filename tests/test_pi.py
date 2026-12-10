@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from aeview.config import PiHarnessSettings, Settings
+from aeview.config import SandboxDomainSettings, Settings
 from aeview.harness import get_adapter
 from aeview.harness.base import AdapterError
 from aeview.harness.pi import (
@@ -17,11 +17,11 @@ from aeview.harness.pi import (
     _seed_agent_dir,
     _stream_error,
     _usage_from_events,
-    resolve_allowed_domains,
     review_dirs,
 )
 from aeview.harness.prompt_schema import RETRY_SUFFIX
 from aeview.process import ProcResult
+from conftest import FakeByteStream, FakeProc, FakeSink
 
 _REVIEW = {"verdict": "approve", "summary": "ok", "findings": [], "next_steps": []}
 
@@ -41,72 +41,11 @@ def _message_end(
     return {"type": "message_end", "message": message}
 
 
-class _FakeProc:
-    """Minimal asyncio subprocess stand-in: stdin is a sink, stdout/stderr are byte streams."""
-
-    def __init__(self, stdout: bytes, stderr: bytes = b"", returncode: int = 0) -> None:
-        self.stdin = _Sink()
-        self.stdout = _ByteStream(stdout)
-        self.stderr = _ByteStream(stderr)
-        self.returncode = returncode
-        self.pid = 4242
-        self.killed = False
-        self.terminated = False
-        self.signals: list[str] = []
-
-    def terminate(self) -> None:
-        self.terminated = True
-        self.signals.append("term")
-        if self.returncode is None:
-            self.returncode = -15
-
-    def kill(self) -> None:
-        self.killed = True
-        self.signals.append("kill")
-        if self.returncode is None:
-            self.returncode = -9
-
-    async def wait(self) -> int:
-        return self.returncode if self.returncode is not None else 0
-
-
-class _Sink:
-    def __init__(self) -> None:
-        self.written = bytearray()
-        self.closed = False
-        self._wrote = asyncio.Event()
-
-    def write(self, data: bytes) -> None:
-        self.written.extend(data)
-        self._wrote.set()
-
-    async def drain(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self.closed = True
-
-    async def wait_closed(self) -> None:
-        return None
-
-
-class _ByteStream:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-        self._sent = False
-
-    async def read(self, _n: int = -1) -> bytes:
-        if self._sent:
-            return b""
-        self._sent = True
-        return self._data
-
-
 @pytest.fixture
 def spawn(monkeypatch):
     """Replace create_subprocess_exec with a queue of canned processes; capture argv."""
     calls: list[dict] = []
-    queue: list[_FakeProc] = []
+    queue: list[FakeProc] = []
 
     async def fake_exec(*argv, **kwargs):
         calls.append({"argv": list(argv), "kwargs": kwargs})
@@ -115,8 +54,9 @@ def spawn(monkeypatch):
         return queue.pop(0)
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
-    # Don't require real binaries on PATH for run tests.
+    # Don't require real binaries on PATH or signal real OS PIDs for run tests.
     monkeypatch.setattr("aeview.harness.pi.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr("aeview.harness.subproc.signal_group", lambda _pid, _sig: False)
     return calls, queue
 
 
@@ -124,38 +64,38 @@ def _jsonl(*events: dict) -> bytes:
     return b"".join(json.dumps(e).encode() + b"\n" for e in events)
 
 
-def _ok_proc(payload: dict | None = None, *, usage: dict | None = None) -> _FakeProc:
+def _ok_proc(payload: dict | None = None, *, usage: dict | None = None) -> FakeProc:
     body = json.dumps(payload if payload is not None else _REVIEW)
     u = usage or {"input": 10, "output": 4, "cost": {"total": 0.02}}
-    return _FakeProc(_jsonl(_message_end(body, usage=u)))
+    return FakeProc(_jsonl(_message_end(body, usage=u)))
 
 
 # --- allowlist resolution -------------------------------------------------------------
 
 
 def test_resolve_allowed_domains_default_is_builtin():
-    assert resolve_allowed_domains(PiHarnessSettings()) == list(BUILTIN_ALLOWED_DOMAINS)
+    assert SandboxDomainSettings().resolve(BUILTIN_ALLOWED_DOMAINS) == list(BUILTIN_ALLOWED_DOMAINS)
 
 
 def test_resolve_allowed_domains_extra_unions():
-    s = PiHarnessSettings(extra_sandbox_allowed_domains=["my-proxy.internal", "api.x.ai"])
-    out = resolve_allowed_domains(s)
+    s = SandboxDomainSettings(extra_sandbox_allowed_domains=["my-proxy.internal", "api.x.ai"])
+    out = s.resolve(BUILTIN_ALLOWED_DOMAINS)
     assert out[-1] == "my-proxy.internal"
     assert out.count("api.x.ai") == 1  # already in built-in; not duplicated
     assert "api.anthropic.com" in out
 
 
 def test_resolve_allowed_domains_only_replaces_and_ignores_extra():
-    s = PiHarnessSettings(
+    s = SandboxDomainSettings(
         extra_sandbox_allowed_domains=["should-be-ignored.example"],
         only_sandbox_allowed_domains=["only.example"],
     )
-    assert resolve_allowed_domains(s) == ["only.example"]
+    assert s.resolve(BUILTIN_ALLOWED_DOMAINS) == ["only.example"]
 
 
 def test_resolve_allowed_domains_only_empty_is_no_network():
-    s = PiHarnessSettings(only_sandbox_allowed_domains=[])
-    assert resolve_allowed_domains(s) == []
+    s = SandboxDomainSettings(only_sandbox_allowed_domains=[])
+    assert s.resolve(BUILTIN_ALLOWED_DOMAINS) == []
 
 
 def test_settings_harness_settings_roundtrip():
@@ -178,7 +118,7 @@ def test_pi_harness_settings_rejects_unknown_key():
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
-        PiHarnessSettings.model_validate({"notAField": 1})
+        SandboxDomainSettings.model_validate({"notAField": 1})
 
 
 # --- paths / isolation ----------------------------------------------------------------
@@ -302,13 +242,7 @@ async def test_seeded_settings_drop_packages(spawn, aeview_home, tmp_path, monke
 async def test_srt_settings_honor_extra_and_only(spawn, aeview_home, tmp_path):
     aeview_home.mkdir(parents=True, exist_ok=True)
     (aeview_home / "settings.json").write_text(
-        json.dumps(
-            {
-                "harnessSettings": {
-                    "pi": {"extraSandboxAllowedDomains": ["proxy.internal"]}
-                }
-            }
-        )
+        json.dumps({"harnessSettings": {"pi": {"extraSandboxAllowedDomains": ["proxy.internal"]}}})
     )
     _, queue = spawn
     queue.append(_ok_proc())
@@ -328,9 +262,10 @@ async def test_srt_settings_honor_extra_and_only(spawn, aeview_home, tmp_path):
     log2 = tmp_path / "inst2" / "review.log"
     log2.parent.mkdir()
     await PiAdapter().run("p", "xai/grok-4.6", tmp_path, log2)
-    assert json.loads((log2.parent / "srt-settings.json").read_text())["network"][
-        "allowedDomains"
-    ] == []
+    assert (
+        json.loads((log2.parent / "srt-settings.json").read_text())["network"]["allowedDomains"]
+        == []
+    )
 
 
 async def test_wipe_only_this_review_session(spawn, aeview_home, tmp_path):
@@ -391,7 +326,7 @@ def test_get_adapter_forwards_override():
 async def test_invalid_json_reprompts_once_same_session(spawn, aeview_home, tmp_path):
     calls, queue = spawn
     session_dir = tmp_path / "inst" / "pi-session"
-    first = _FakeProc(_jsonl(_message_end("not json")))
+    first = FakeProc(_jsonl(_message_end("not json")))
     orig_wait = first.wait
 
     async def plant_and_wait() -> int:
@@ -416,8 +351,8 @@ async def test_invalid_json_reprompts_once_same_session(spawn, aeview_home, tmp_
 
 async def test_two_invalid_answers_fail(spawn, aeview_home, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(_jsonl(_message_end("nope"))))
-    queue.append(_FakeProc(_jsonl(_message_end("still nope"))))
+    queue.append(FakeProc(_jsonl(_message_end("nope"))))
+    queue.append(FakeProc(_jsonl(_message_end("still nope"))))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError, match="matching the schema"):
@@ -440,7 +375,7 @@ async def test_schema_invalid_payload_reprompts(spawn, aeview_home, tmp_path):
 
 async def test_nonzero_exit_is_adapter_error(spawn, aeview_home, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(b"", stderr=b"auth failed", returncode=1))
+    queue.append(FakeProc(b"", stderr=b"auth failed", returncode=1))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError, match="exited 1") as ei:
@@ -450,7 +385,7 @@ async def test_nonzero_exit_is_adapter_error(spawn, aeview_home, tmp_path):
 
 async def test_rate_limit_exit_is_transient(spawn, aeview_home, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1))
+    queue.append(FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError) as ei:
@@ -460,7 +395,7 @@ async def test_rate_limit_exit_is_transient(spawn, aeview_home, tmp_path):
 
 async def test_stream_error_stop_reason(spawn, aeview_home, tmp_path):
     _, queue = spawn
-    queue.append(_FakeProc(_jsonl(_message_end("x", stop="error", error="overloaded, try again"))))
+    queue.append(FakeProc(_jsonl(_message_end("x", stop="error", error="overloaded, try again"))))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError, match="overloaded") as ei:
@@ -474,14 +409,14 @@ async def test_stdin_is_fed_concurrently_with_stdout(spawn, aeview_home, tmp_pat
     calls, queue = spawn
     body = json.dumps(_REVIEW)
     payload = _jsonl(_message_end(body, usage={"input": 1, "output": 1}))
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
 
-    class _WaitForStdin(_ByteStream):
+    class _WaitForStdin(FakeByteStream):
         def __init__(self) -> None:
             super().__init__(payload)
 
         async def read(self, _n: int = -1) -> bytes:
-            await proc.stdin._wrote.wait()
+            await proc.stdin.wrote.wait()
             return await super().read(_n)
 
     proc.stdout = _WaitForStdin()
@@ -496,12 +431,12 @@ async def test_stdin_is_fed_concurrently_with_stdout(spawn, aeview_home, tmp_pat
 
 
 async def test_cancel_reaps_the_child(monkeypatch, aeview_home, tmp_path):
-    from aeview.harness import pi as pi_mod
+    from aeview.harness import subproc
 
     started = asyncio.Event()
     seen: list = []
 
-    class _Hang(_FakeProc):
+    class _Hang(FakeProc):
         def __init__(self) -> None:
             super().__init__(b"", returncode=None)
 
@@ -518,13 +453,17 @@ async def test_cancel_reaps_the_child(monkeypatch, aeview_home, tmp_path):
         return hang
 
     def fake_signal(pid, sig):
+        del pid
+        if sig == 0:
+            return hang is not None and hang.returncode is None
         seen.append(sig)
         if hang is not None:
             hang.returncode = -sig
+        return True
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", hang_exec)
     monkeypatch.setattr("aeview.harness.pi.which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(pi_mod, "_signal_group", fake_signal)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     task = asyncio.create_task(PiAdapter().run("p", "xai/grok-4.6", tmp_path, log))
@@ -554,67 +493,9 @@ async def test_seeded_auth_is_readonly_and_not_written_back(
     assert not (log.parent / "pi-agent" / "auth.json").exists()
 
 
-async def test_kill_sends_term_before_kill(monkeypatch):
-    from aeview.harness import pi as pi_mod
-    from aeview.harness.pi import _kill
-
-    seen: list = []
-
-    def fake_signal(pid, sig):
-        seen.append(sig)
-        if sig == signal.SIGTERM:
-            proc.returncode = -15
-
-    proc = _FakeProc(b"", returncode=None)
-    proc.pid = 4242
-    monkeypatch.setattr(pi_mod, "_signal_group", fake_signal)
-    await _kill(proc)
-    assert seen == [signal.SIGTERM]
-
-
-async def test_kill_escalates_to_sigkill_when_term_is_ignored(monkeypatch):
-    from aeview.harness import pi as pi_mod
-    from aeview.harness.pi import _kill
-
-    seen: list = []
-
-    def fake_signal(pid, sig):
-        seen.append(sig)
-
-    async def expire(_awaitable, timeout=None):
-        raise TimeoutError
-
-    proc = _FakeProc(b"", returncode=None)
-    proc.pid = 4242
-    monkeypatch.setattr(pi_mod, "_signal_group", fake_signal)
-    monkeypatch.setattr(pi_mod.asyncio, "wait_for", expire)
-    await _kill(proc)
-    assert seen == [signal.SIGTERM, signal.SIGKILL]
-
-
-async def test_kill_escalates_on_cancelled_wait(monkeypatch):
-    from aeview.harness import pi as pi_mod
-    from aeview.harness.pi import _kill
-
-    seen: list = []
-
-    def fake_signal(pid, sig):
-        seen.append(sig)
-
-    async def cancelled(_awaitable, timeout=None):
-        raise asyncio.CancelledError
-
-    proc = _FakeProc(b"", returncode=None)
-    proc.pid = 4242
-    monkeypatch.setattr(pi_mod, "_signal_group", fake_signal)
-    monkeypatch.setattr(pi_mod.asyncio, "wait_for", cancelled)
-    await _kill(proc)
-    assert seen == [signal.SIGTERM, signal.SIGKILL]
-
-
 async def test_timeout_is_fail_fast(monkeypatch, aeview_home, tmp_path):
     async def hang_exec(*_a, **_k):
-        class P(_FakeProc):
+        class P(FakeProc):
             def __init__(self) -> None:
                 super().__init__(b"")
 
@@ -626,6 +507,7 @@ async def test_timeout_is_fail_fast(monkeypatch, aeview_home, tmp_path):
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", hang_exec)
     monkeypatch.setattr("aeview.harness.pi.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr("aeview.harness.subproc.signal_group", lambda _pid, _sig: False)
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError, match="timed out") as ei:
@@ -738,7 +620,7 @@ async def test_secrets_are_scrubbed_on_failure(spawn, aeview_home, tmp_path, mon
     (agent / "models.json").write_text("{}")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     _, queue = spawn
-    queue.append(_FakeProc(b"", stderr=b"auth failed", returncode=1))
+    queue.append(FakeProc(b"", stderr=b"auth failed", returncode=1))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     with pytest.raises(AdapterError):
@@ -749,12 +631,13 @@ async def test_secrets_are_scrubbed_on_failure(spawn, aeview_home, tmp_path, mon
 
 
 async def test_broken_pipe_on_stdin_surfaces_child_exit(spawn, aeview_home, tmp_path):
-    class _Broken(_Sink):
-        def write(self, _data: bytes) -> None:
+    class _Broken(FakeSink):
+        def write(self, data: bytes) -> None:
+            del data
             raise BrokenPipeError("broken")
 
     _, queue = spawn
-    proc = _FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1)
+    proc = FakeProc(b"", stderr=b"rate limit hit, try again", returncode=1)
     proc.stdin = _Broken()
     queue.append(proc)
     log = tmp_path / "inst" / "review.log"
@@ -764,14 +647,13 @@ async def test_broken_pipe_on_stdin_surfaces_child_exit(spawn, aeview_home, tmp_
     assert ei.value.transient is True
 
 
-async def test_jsonl_reassembles_across_reads_and_eof_without_newline(
-    spawn, aeview_home, tmp_path
-):
+async def test_jsonl_reassembles_across_reads_and_eof_without_newline(spawn, aeview_home, tmp_path):
     payload = _jsonl(_message_end(json.dumps(_REVIEW))).rstrip(b"\n")  # no trailing newline
     chunks = [payload[i : i + 7] for i in range(0, len(payload), 7)]
 
-    class _Chunked:
+    class _Chunked(FakeByteStream):
         def __init__(self) -> None:
+            super().__init__(b"")
             self._chunks = list(chunks)
 
         async def read(self, _n: int = -1) -> bytes:
@@ -780,7 +662,7 @@ async def test_jsonl_reassembles_across_reads_and_eof_without_newline(
             return self._chunks.pop(0)
 
     _, queue = spawn
-    proc = _FakeProc(b"")
+    proc = FakeProc(b"")
     proc.stdout = _Chunked()
     queue.append(proc)
     log = tmp_path / "inst" / "review.log"
@@ -792,7 +674,7 @@ async def test_jsonl_reassembles_across_reads_and_eof_without_newline(
 async def test_non_json_stdout_is_teed_and_review_still_succeeds(spawn, aeview_home, tmp_path):
     _, queue = spawn
     banner = b"starting up\n"
-    queue.append(_FakeProc(banner + _jsonl(_message_end(json.dumps(_REVIEW)))))
+    queue.append(FakeProc(banner + _jsonl(_message_end(json.dumps(_REVIEW)))))
     log = tmp_path / "inst" / "review.log"
     log.parent.mkdir()
     out = await PiAdapter().run("p", "xai/grok-4.6", tmp_path, log)
@@ -858,9 +740,7 @@ def test_preflight_warns_when_both_present(monkeypatch):
 
 def test_preflight_warns_when_version_fails(monkeypatch):
     monkeypatch.setattr("aeview.harness.pi.which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(
-        "aeview.harness.pi.run_sync", lambda *a, **k: ProcResult(1, "", "boom")
-    )
+    monkeypatch.setattr("aeview.harness.pi.run_sync", lambda *a, **k: ProcResult(1, "", "boom"))
     pf = PiAdapter().preflight()
     assert pf.status == "warn"
     assert "could not run --version" in pf.detail

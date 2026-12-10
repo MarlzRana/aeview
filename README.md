@@ -7,7 +7,7 @@
 **Fan code reviewers across multiple AI agent harnesses, then merge one deduplicated verdict.**
 
 aeview runs the *same* change past several reviewers — each a prompt you check into your repo —
-across several agent harnesses (Claude Code, Codex, Copilot, pi), in parallel. It collects every
+across several agent harnesses (Antigravity, Claude Code, Codex, Copilot, pi), in parallel. It collects every
 finding, deduplicates them with an LLM judge, and writes a single `report.json` plus an exit code
 you can loop on: `0` approve · `1` needs-attention · `2` error.
 
@@ -66,10 +66,11 @@ Everything is persisted under `~/.aeview/runs/<id>/`, so a killed run can be `re
 - **Python 3.14+** (the `uv` installer can fetch one for you).
 - **macOS or Linux.**
 - **Harness auth.** Claude Code, Codex, and Copilot are driven through their Python SDKs, which
-  **bundle a pinned CLI binary** — you don't install those CLIs separately. The `pi` harness is
-  PATH-gated: install [`pi`](https://github.com/earendil-works/pi) and
+  **bundle a pinned CLI binary** — you don't install those CLIs separately. The `antigravity` and
+  `pi` harnesses are PATH-gated: install [`agy`](https://antigravity.google) for `antigravity`,
+  [`pi`](https://github.com/earendil-works/pi) for `pi`, and
   [`srt`](https://github.com/anthropic-experimental/sandbox-runtime) (`npm i -g @anthropic-ai/sandbox-runtime`)
-  yourself. You need to be authenticated with each harness a reviewer uses. Run
+  for either harness yourself. You need to be authenticated with each harness a reviewer uses. Run
   [`aeview doctor`](#commands) to see exactly what's missing for the reviewers you have.
 - **`gh`** (GitHub CLI) — for `--scope pr`, for `--post-comments` (posting the review onto the PR),
   and to auto-detect a branch's base from its open PR. Optional otherwise: aeview falls back to
@@ -188,6 +189,7 @@ A reviewer lives at `.aeview/reviewers/<name>/REVIEWER.md`: YAML frontmatter + a
 name: security
 description: Hunts auth, injection, and trust-boundary bugs.
 harnesses:
+  - { harness: antigravity, model: gemini-4-neon, thinking: high }
   - { harness: claude-code, model: claude-opus-4-8 }
   - { harness: codex, model: gpt-5.5, thinking: xhigh }
   - { harness: copilot, model: gemini-3.1-pro-preview }
@@ -256,8 +258,8 @@ custom-schemas:
   rejected up front, when the reviewer resolves.
 - **Optional sub-fields** in a fragment are expressed the OpenAI-strict way — nullable and still
   listed in `required` (e.g. `{ "type": ["string", "null"] }`) — so they behave the same across all
-  four harnesses. Omitting a field from `required` makes it truly optional on claude/copilot/pi but
-  the codex harness will still require it.
+  five harnesses. Omitting a field from `required` makes it truly optional on
+  antigravity/claude/copilot/pi but the codex harness will still require it.
 - The composed schema is **frozen** with the run, so `aeview resume` validates against the exact
   shape the reviewer started with (never a since-edited `REVIEWER.md`).
 - Dedup keeps the **survivor verbatim**: when a reviewer's custom finding merges with another, only
@@ -453,6 +455,7 @@ A harness instance is `{ harness, model, thinking? }`. Supported harnesses:
 
 | `harness` | Driven via | Example `model` |
 |---|---|---|
+| `antigravity` | `agy` CLI + `srt` (not bundled) | `gemini-4-neon` (e.g. `thinking: high`) |
 | `claude-code` | `claude-agent-sdk` | `claude-opus-4-8` |
 | `codex` | `openai-codex` | `gpt-5.5` (e.g. `thinking: xhigh`) |
 | `copilot` | `github-copilot-sdk` | a Copilot-served model |
@@ -461,13 +464,16 @@ A harness instance is `{ harness, model, thinking? }`. Supported harnesses:
 Every harness runs **read-anywhere, write-nowhere**: a reviewer can read any file (to gather
 context) but cannot modify your repo. Claude Code and Codex enforce this with their native
 read-only sandboxes; Copilot uses a deny-by-default permission handler that only approves reads;
-pi wraps the whole process in [Anthropic Sandbox Runtime](https://github.com/anthropic-experimental/sandbox-runtime)
-(`srt`), with a write hole only for that review's session file.
+Antigravity and pi wrap the whole process in
+[Anthropic Sandbox Runtime](https://github.com/anthropic-experimental/sandbox-runtime) (`srt`),
+blocking writes to your repo at the OS level while allowing read-only shell commands (`rg`, `git`,
+etc.) and carving out write holes only for per-review scratch/session state (Antigravity also passes
+session-only `--settings` deny rules blocking file writes, URLs, and MCP as defense-in-depth).
 
 Claude / Codex / Copilot run a **pinned binary**, so aeview is insulated from your own CLI
-upgrades (Copilot's SDK downloads its pinned runtime into a local cache on first use). `pi` uses
-whatever `pi` (and `srt`) are on PATH. To point a harness at a different
-binary, set [`overrideHarnessBinaries`](#configuration).
+upgrades (Copilot's SDK downloads its pinned runtime into a local cache on first use). `antigravity`
+and `pi` use whatever `agy` / `pi` (and `srt`) are on PATH. To point a
+harness at a different binary, set [`overrideHarnessBinaries`](#configuration).
 A parent Copilot session can export `COPILOT_CLI_PATH` for its own CLI, which may use a different SDK
 protocol version. aeview ignores this variable so reviews use the SDK-matched runtime instead.
 Use `overrideHarnessBinaries.copilot` for an explicit binary override.
@@ -536,6 +542,9 @@ are camelCase; the JSON run artifacts (`report.json`, `review.json`) use snake_c
   "reviewTimeoutSeconds": 1200,
   "overrideHarnessBinaries": { "codex": "/usr/local/bin/codex" },
   "harnessSettings": {
+    "antigravity": {
+      "extraSandboxAllowedDomains": ["my-proxy.internal"]
+    },
     "pi": {
       "extraSandboxAllowedDomains": ["my-proxy.internal"]
     }
@@ -549,8 +558,8 @@ are camelCase; the JSON run artifacts (`report.json`, `review.json`) use snake_c
 | `deduplicationHarness` | The harness used to deduplicate findings across the panel. |
 | `retention` | Auto-prune old runs: keep at least the newest `keepLast`, and drop runs that are *also* older than `ttlDays` days. |
 | `reviewTimeoutSeconds` | Timeout (seconds) per harness attempt; transient errors retry, so a review's total time can exceed it. A timed-out review fails fast (no retry); `resume` re-runs it. |
-| `overrideHarnessBinaries` | Optional per-harness override of the CLI binary, by path. Keys: `claude-code`, `codex`, `copilot`, `pi`. |
-| `harnessSettings.pi` | Pi-only sandbox knobs. `extraSandboxAllowedDomains` is unioned onto the built-in model-API allowlist; `onlySandboxAllowedDomains` (when set) *replaces* that list and ignores `extra`. |
+| `overrideHarnessBinaries` | Optional per-harness override of the CLI binary, by path. Keys: `antigravity`, `claude-code`, `codex`, `copilot`, `pi`. |
+| `harnessSettings.antigravity`, `harnessSettings.pi` | SRT sandbox network knobs for `antigravity` and `pi`. `extraSandboxAllowedDomains` is unioned onto the harness's built-in API allowlist; `onlySandboxAllowedDomains` (when set) *replaces* that list and ignores `extra`. |
 
 ## Commands
 

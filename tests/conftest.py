@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -163,3 +164,68 @@ def stub_gh(monkeypatch):
     stub_dir = Path(__file__).parent / "stubs"
     monkeypatch.setenv("PATH", f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("AEVIEW_GH_BASE", "main")
+
+
+class FakeSink:
+    """Minimal asyncio.StreamWriter stand-in for CLI subprocess tests."""
+
+    def __init__(self) -> None:
+        self.written = bytearray()
+        self.closed = False
+        self.wrote = asyncio.Event()
+
+    def write(self, data: bytes) -> None:
+        self.written.extend(data)
+        self.wrote.set()
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class FakeByteStream:
+    """Minimal asyncio.StreamReader stand-in yielding a single byte payload then EOF."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._sent = False
+
+    async def read(self, _n: int = -1) -> bytes:
+        if self._sent:
+            return b""
+        self._sent = True
+        return self._data
+
+
+class FakeProc:
+    """Minimal asyncio.subprocess.Process stand-in shared by CLI adapter and subproc tests."""
+
+    def __init__(
+        self,
+        stdout: bytes,
+        stderr: bytes = b"",
+        returncode: int | None = 0,
+        *,
+        pid: int = 5151,
+    ) -> None:
+        self.stdin = FakeSink()
+        self.stdout = FakeByteStream(stdout)
+        self.stderr = FakeByteStream(stderr)
+        self.returncode = returncode
+        self.pid = pid
+        self.terminated = False
+        self.killed = False
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+    async def wait(self) -> int:
+        return self.returncode if self.returncode is not None else 0
