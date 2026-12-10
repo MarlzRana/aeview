@@ -159,6 +159,10 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     assert f"TMPDIR={resolved_tmp}" in env_assignments
     assert f"TMP={resolved_tmp}" in env_assignments
     assert f"TEMP={resolved_tmp}" in env_assignments
+    assert f"XDG_CONFIG_HOME={resolved_home / '.gemini' / 'config'}" in env_assignments
+    assert f"XDG_CACHE_HOME={resolved_home / '.gemini' / 'cache'}" in env_assignments
+    assert f"XDG_DATA_HOME={resolved_home / '.gemini' / 'data'}" in env_assignments
+    assert f"XDG_STATE_HOME={resolved_home / '.gemini' / 'state'}" in env_assignments
     assert "AGY_CLI_DISABLE_AUTO_UPDATE=true" in env_assignments
 
     agy_argv = argv[agy_idx:]
@@ -212,9 +216,11 @@ async def test_argv_settings_schema_and_stdin(spawn, tmp_path):
     assert json.loads(raw_stdin) == {"event": "user", "message": {"content": prompt}}
     assert proc.stdin.closed is True
 
-    # Isolated per-review home was cleaned up in finally (no unsandboxed subprocess invoked).
+    # Isolated per-review home and scratch dir were both cleaned up in finally (no unsandboxed
+    # post-review subprocess invoked).
     assert len(calls) == 1
     assert not home_dir.exists()
+    assert not tmp_dir.exists()
 
 
 def test_sandbox_domain_settings_resolve_extra_and_only():
@@ -328,6 +334,110 @@ async def test_isolated_home_seeds_minimal_files_excludes_settings_and_cleans_up
     # Isolated home (and seeded secret) is deleted in finally; real Keychains is untouched.
     assert not home_dir.exists()
     assert keychain_file.exists()
+
+
+async def test_wipe_only_this_review_home_and_isolate_siblings(aeview_home, monkeypatch, tmp_path):
+    real_home = aeview_home.parent
+    real_keychains = real_home / "Library" / "Keychains"
+    real_keychains.mkdir(parents=True)
+
+    inst_dir = tmp_path / "reviewers" / "default" / "antigravity-gemini-4-neon"
+    log = inst_dir / "review.log"
+    expected_home = inst_dir / "agy-home"
+    expected_tmp = inst_dir / "agy-tmp"
+    # Plant stale leftovers in this review's home (including a leaked settings.json and an old
+    # Keychains symlink) plus a sibling review's home that must remain untouched.
+    stale_agy = expected_home / ".gemini" / "antigravity-cli"
+    stale_agy.mkdir(parents=True)
+    (stale_agy / "settings.json").write_text('{"permissions": {"allow": ["command(*)"]}}')
+    (expected_home / "Library").mkdir(parents=True)
+    stale_target = tmp_path / "old-keychains"
+    stale_target.mkdir()
+    (expected_home / "Library" / "Keychains").symlink_to(stale_target)
+
+    sibling_home = tmp_path / "reviewers" / "security" / "antigravity-gemini-4-neon" / "agy-home"
+    sibling_marker = sibling_home / "keep.txt"
+    sibling_home.mkdir(parents=True)
+    sibling_marker.write_text("sibling-state", encoding="utf-8")
+
+    observed: dict[str, object] = {}
+
+    async def inspecting_exec(*argv, **_kwargs):
+        observed["argv"] = list(argv)
+        observed["stale_settings_present"] = (stale_agy / "settings.json").exists()
+        observed["kc_target"] = (expected_home / "Library" / "Keychains").resolve()
+        observed["sibling_intact"] = sibling_marker.exists()
+        return _ok_proc()
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", inspecting_exec)
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
+
+    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
+    assert f"HOME={expected_home.resolve()}" in observed["argv"]  # type: ignore[operator]
+    assert f"TMPDIR={expected_tmp.resolve()}" in observed["argv"]  # type: ignore[operator]
+    assert observed["stale_settings_present"] is False
+    assert observed["kc_target"] == real_keychains.resolve()
+    assert observed["sibling_intact"] is True
+    assert sibling_marker.exists()
+    assert not expected_home.exists()
+    assert not expected_tmp.exists()
+
+
+async def test_pre_run_cleanup_restores_readonly_dir_and_rejects_unremovable_home(
+    aeview_home, monkeypatch, tmp_path
+):
+    real_home = aeview_home.parent
+    src_agy = real_home / ".gemini" / "antigravity-cli"
+    src_agy.mkdir(parents=True)
+    (src_agy / "installation_id").write_text("real-id", encoding="utf-8")
+
+    external_sentinel = tmp_path / "external_sentinel.txt"
+    external_sentinel.write_text("do-not-overwrite", encoding="utf-8")
+
+    log = tmp_path / "inst" / "review.log"
+    home_dir, _, _ = review_dirs(log)
+    # Simulate a hostile previous attempt that planted a symlink to an external file and
+    # stripped write permission from the containing directory (chmod 0500).
+    hardened_agy = home_dir / ".gemini" / "antigravity-cli"
+    hardened_agy.mkdir(parents=True)
+    (hardened_agy / "installation_id").symlink_to(external_sentinel)
+    hardened_agy.chmod(0o500)
+
+    monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
+
+    async def ok_exec(*_argv, **_kwargs):
+        return _ok_proc()
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", ok_exec)
+    try:
+        out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
+        assert out.review.verdict == "approve"
+        # External sentinel was never overwritten through the planted symlink.
+        assert external_sentinel.read_text(encoding="utf-8") == "do-not-overwrite"
+        assert not home_dir.exists()
+    finally:
+        if hardened_agy.exists():
+            hardened_agy.chmod(0o700)
+
+    # If stale home removal genuinely fails (e.g. immutable file), startup fails closed before
+    # seeding any credentials.
+    seeded = False
+
+    def spy_seed(h: Path) -> Path:
+        nonlocal seeded
+        seeded = True
+        return agy_mod._seed_home_dir(h)
+
+    monkeypatch.setattr(
+        agy_mod, "_remove_tree", lambda _p: (_ for _ in ()).throw(PermissionError("immutable"))
+    )
+    monkeypatch.setattr(agy_mod, "_seed_home_dir", spy_seed)
+    with pytest.raises(AdapterError, match="immutable") as ei:
+        await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "inst2" / "log")
+    assert ei.value.transient is False
+    assert seeded is False
 
 
 async def test_ssl_cert_file_injected_only_when_unset_and_system_bundle_exists(
@@ -995,11 +1105,13 @@ async def test_invoke_cancels_sibling_pipe_tasks_when_one_raises(spawn, tmp_path
     assert stderr_cancelled is True
 
 
-async def test_writer_closed_before_home_cleanup(aeview_home, monkeypatch, tmp_path):
+async def test_finally_removes_home_and_tmp_and_logs_cleanup_error(
+    aeview_home, monkeypatch, tmp_path
+):
     del aeview_home
-    writer_closed_at_cleanup: list[bool] = []
     orig_writer_cls = agy_mod.EventLogWriter
-    orig_cleanup = agy_mod._cleanup_home_dir
+    orig_remove = agy_mod._remove_tree
+    created_writers: list[_TrackingWriter] = []
 
     class _TrackingWriter(orig_writer_cls):
         def __init__(self, *a, **k) -> None:
@@ -1011,24 +1123,41 @@ async def test_writer_closed_before_home_cleanup(aeview_home, monkeypatch, tmp_p
             self.was_closed = True
             super().close()
 
-    created_writers: list[_TrackingWriter] = []
+    call_count = 0
 
-    def tracking_cleanup(home_dir: Path) -> None:
-        if created_writers and created_writers[-1].was_closed:
-            writer_closed_at_cleanup.append(True)
-        orig_cleanup(home_dir)
+    def fail_on_final_home(path: Path) -> None:
+        nonlocal call_count
+        call_count += 1
+        # Startup calls _remove_tree twice (home_dir, tmp_dir); fail on the 3rd call (finally home)
+        # so tmp_dir still gets cleaned and the error is logged before writer.close().
+        if call_count == 3:
+            raise OSError("device busy")
+        orig_remove(path)
 
     async def fake_exec(*_a, **_k):
         return _ok_proc()
 
     monkeypatch.setattr(agy_mod, "EventLogWriter", _TrackingWriter)
-    monkeypatch.setattr(agy_mod, "_cleanup_home_dir", tracking_cleanup)
+    monkeypatch.setattr(agy_mod, "_remove_tree", fail_on_final_home)
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
     monkeypatch.setattr("aeview.harness.antigravity.which", lambda name: f"/bin/{name}")
     monkeypatch.setattr(subproc, "signal_group", lambda _pid, _sig: False)
 
-    await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, tmp_path / "inst" / "log")
-    assert writer_closed_at_cleanup == [True]
+    log = tmp_path / "inst" / "review.log"
+    home_dir, tmp_dir, _ = review_dirs(log)
+    out = await AntigravityAdapter().run("p", "gemini-4-neon", tmp_path, log)
+    assert out.review.verdict == "approve"
+    assert not tmp_dir.exists()
+    assert created_writers[-1].was_closed is True
+    lines = [json.loads(ln) for ln in log.read_text().splitlines()]
+    assert any(
+        ln["kind"] == "event"
+        and ln["event"].get("type") == "aeview.cleanup_error"
+        and "device busy" in ln["event"].get("error", "")
+        for ln in lines
+    )
+    # Clean up the intentionally retained home_dir from the test tempdir.
+    orig_remove(home_dir)
 
 
 # --- preflight ------------------------------------------------------------------------

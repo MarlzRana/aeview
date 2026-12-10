@@ -25,9 +25,10 @@ Read-only enforcement & isolation (live-verified against `agy 1.5.20` + `srt`):
   `write_file(*)`, `write_file(/)`, `read_url(*)`, `execute_url(*)`, and `mcp(*)` as
   defense-in-depth.
 - `--disable-slash-commands` prevents prompt text from triggering slash-command/skill expansion.
-- `finally` removes the entire per-review `agy-home/` (after unlinking any `Keychains` symlink),
-  leaving zero conversation state or seeded credentials on disk and running no unsandboxed
-  post-review subprocess.
+- `finally` removes both per-review `agy-home/` and `agy-tmp/` (restoring directory permissions
+  without following symlinks so sandbox-hardened dirs cannot survive, and logging any cleanup
+  failure to `review.log`), leaving zero conversation state, scratch files, or seeded credentials
+  on disk and running no unsandboxed post-review subprocess.
 
 `agy` and `srt` are PATH-gated (not bundled). `settings.overrideHarnessBinaries["antigravity"]` is
 argv[0] for `agy`; absent/empty falls back to `which("agy")`; `srt` is always `which("srt")`.
@@ -123,7 +124,7 @@ def _seed_home_dir(home_dir: Path) -> Path:
     """Create the per-review isolated `$HOME` for `agy` and return its resolved `.gemini/` dir."""
     gemini_dir = home_dir / ".gemini"
     agy_dir = gemini_dir / "antigravity-cli"
-    agy_dir.mkdir(parents=True, exist_ok=True)
+    agy_dir.mkdir(parents=True, exist_ok=False)
     real_home = Path.home().resolve()
     # On macOS, agy reads OAuth credentials from the login Keychain under $HOME/Library/Keychains.
     # Symlinking only Keychains (outside SRT allowWrite) enables read-only silent auth with zero
@@ -131,7 +132,7 @@ def _seed_home_dir(home_dir: Path) -> Path:
     real_keychains = real_home / "Library" / "Keychains"
     if real_keychains.is_dir():
         lib_dir = home_dir / "Library"
-        lib_dir.mkdir(exist_ok=True)
+        lib_dir.mkdir(exist_ok=False)
         (lib_dir / "Keychains").symlink_to(real_keychains)
     src_agy = real_home / ".gemini" / "antigravity-cli"
     for name in _SEEDED_HOME_FILES:
@@ -144,13 +145,34 @@ def _seed_home_dir(home_dir: Path) -> Path:
     return gemini_dir.resolve()
 
 
-def _cleanup_home_dir(home_dir: Path) -> None:
-    """Remove the per-review isolated home (conversations + any seeded credentials)."""
-    keychains = home_dir / "Library" / "Keychains"
-    with contextlib.suppress(OSError):
-        if keychains.is_symlink():
-            keychains.unlink(missing_ok=True)
-    shutil.rmtree(home_dir, ignore_errors=True)
+def _chmod_dirs_writable(root: Path) -> None:
+    """Restore owner rwx on real directories so `rmtree` can descend and unlink hardened trees."""
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current.is_symlink() or not current.is_dir():
+            continue
+        with contextlib.suppress(OSError):
+            current.chmod(0o700)
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(current):
+                if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+
+
+def _remove_tree(path: Path) -> None:
+    """Strictly remove a per-review dir (or leftover symlink), restoring dir permissions first.
+
+    `shutil.rmtree` uses `follow_symlinks=False`, so nested symlinks (including macOS
+    `Library/Keychains`) are unlinked without touching their targets.
+    """
+    if path.is_symlink():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+    _chmod_dirs_writable(path)
+    shutil.rmtree(path)
 
 
 @dataclass(slots=True)
@@ -197,10 +219,12 @@ class AntigravityAdapter:
         writer = EventLogWriter(log_path, harness=self.name, model=model)
         state = _StreamState()
         try:
-            _cleanup_home_dir(home_dir)
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            home_dir.mkdir(parents=True, exist_ok=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
+            # Fail closed if a stale dir cannot be removed, then create fresh dirs (exist_ok=False)
+            # so seeding can never follow a sandbox-planted symlink from an earlier attempt.
+            _remove_tree(home_dir)
+            _remove_tree(tmp_dir)
+            home_dir.mkdir(parents=True, exist_ok=False)
+            tmp_dir.mkdir(parents=True, exist_ok=False)
             resolved_home = home_dir.resolve()
             resolved_tmp = tmp_dir.resolve()
             gemini_dir = _seed_home_dir(resolved_home)
@@ -252,8 +276,20 @@ class AntigravityAdapter:
             writer.result()
             return out
         finally:
-            writer.close()
-            _cleanup_home_dir(home_dir)
+            try:
+                for cleanup_dir in (home_dir, tmp_dir):
+                    try:
+                        _remove_tree(cleanup_dir)
+                    except OSError as exc:
+                        writer.append(
+                            {
+                                "type": "aeview.cleanup_error",
+                                "path": str(cleanup_dir),
+                                "error": str(exc),
+                            }
+                        )
+            finally:
+                writer.close()
 
     async def run(
         self,
@@ -279,13 +315,18 @@ class AntigravityAdapter:
         model: str,
         effort: str | None,
     ) -> list[str]:
-        # Set HOME/TMPDIR/TMP/TEMP on the inner `env` argv rather than srt's outer env (srt's
-        # mux Unix socket hits EINVAL under deep TMPDIR paths on macOS sandbox-exec).
+        # Set HOME/TMPDIR/TMP/TEMP and XDG_* on the inner `env` argv rather than srt's outer env
+        # (srt's mux Unix socket hits EINVAL under deep TMPDIR paths on macOS sandbox-exec).
+        xdg_root = home_dir / ".gemini"
         env_args = [
             f"HOME={home_dir}",
             f"TMPDIR={tmp_dir}",
             f"TMP={tmp_dir}",
             f"TEMP={tmp_dir}",
+            f"XDG_CONFIG_HOME={xdg_root / 'config'}",
+            f"XDG_CACHE_HOME={xdg_root / 'cache'}",
+            f"XDG_DATA_HOME={xdg_root / 'data'}",
+            f"XDG_STATE_HOME={xdg_root / 'state'}",
             "AGY_CLI_DISABLE_AUTO_UPDATE=true",
         ]
         if not os.environ.get("SSL_CERT_FILE") and _SYSTEM_SSL_CERT_FILE.is_file():

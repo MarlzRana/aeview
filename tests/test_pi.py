@@ -17,7 +17,6 @@ from aeview.harness.pi import (
     _seed_agent_dir,
     _stream_error,
     _usage_from_events,
-    resolve_allowed_domains,
     review_dirs,
 )
 from aeview.harness.prompt_schema import RETRY_SUFFIX
@@ -75,12 +74,12 @@ def _ok_proc(payload: dict | None = None, *, usage: dict | None = None) -> FakeP
 
 
 def test_resolve_allowed_domains_default_is_builtin():
-    assert resolve_allowed_domains(SandboxDomainSettings()) == list(BUILTIN_ALLOWED_DOMAINS)
+    assert SandboxDomainSettings().resolve(BUILTIN_ALLOWED_DOMAINS) == list(BUILTIN_ALLOWED_DOMAINS)
 
 
 def test_resolve_allowed_domains_extra_unions():
     s = SandboxDomainSettings(extra_sandbox_allowed_domains=["my-proxy.internal", "api.x.ai"])
-    out = resolve_allowed_domains(s)
+    out = s.resolve(BUILTIN_ALLOWED_DOMAINS)
     assert out[-1] == "my-proxy.internal"
     assert out.count("api.x.ai") == 1  # already in built-in; not duplicated
     assert "api.anthropic.com" in out
@@ -91,12 +90,12 @@ def test_resolve_allowed_domains_only_replaces_and_ignores_extra():
         extra_sandbox_allowed_domains=["should-be-ignored.example"],
         only_sandbox_allowed_domains=["only.example"],
     )
-    assert resolve_allowed_domains(s) == ["only.example"]
+    assert s.resolve(BUILTIN_ALLOWED_DOMAINS) == ["only.example"]
 
 
 def test_resolve_allowed_domains_only_empty_is_no_network():
     s = SandboxDomainSettings(only_sandbox_allowed_domains=[])
-    assert resolve_allowed_domains(s) == []
+    assert s.resolve(BUILTIN_ALLOWED_DOMAINS) == []
 
 
 def test_settings_harness_settings_roundtrip():

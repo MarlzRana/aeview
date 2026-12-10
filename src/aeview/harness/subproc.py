@@ -43,6 +43,9 @@ async def communicate_jsonl(
 
     Normalizes spawn and runtime failures to `AdapterError` (preserving `CancelledError`), reaps
     the process group in `finally`, and cancels/drains sibling I/O tasks so none outlive the call.
+    Once both stdout and stderr reach clean EOF and `proc` is reaped, detached stdio-closed
+    grandchildren are left to the outer sandbox teardown rather than risking a signal against a
+    recycled PGID.
     """
     try:
         proc = await asyncio.create_subprocess_exec(

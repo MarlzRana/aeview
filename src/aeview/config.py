@@ -81,13 +81,7 @@ class SandboxDomainSettings(BaseModel):
         """`only` replaces `builtin` (and extra is ignored); otherwise extra unions onto it."""
         if self.only_sandbox_allowed_domains is not None:
             return list(self.only_sandbox_allowed_domains)
-        seen = set(builtin)
-        out = list(builtin)
-        for host in self.extra_sandbox_allowed_domains:
-            if host not in seen:
-                seen.add(host)
-                out.append(host)
-        return out
+        return list(dict.fromkeys((*builtin, *self.extra_sandbox_allowed_domains)))
 
 
 class HarnessSettings(BaseModel):

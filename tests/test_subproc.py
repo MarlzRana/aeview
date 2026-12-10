@@ -599,3 +599,59 @@ async def test_communicate_jsonl_retrieves_sibling_exceptions_without_unhandled_
         writer.close()
 
     assert unhandled == []
+
+
+async def test_communicate_jsonl_signals_reaped_group_when_only_one_pipe_reaches_eof(
+    monkeypatch, tmp_path
+):
+    # Asymmetric EOF: stdout reaches EOF cleanly while stderr stays open (held by a descendant)
+    # and the leader is already reaped (returncode=0). Cancelling must still pass check_group=True
+    # and signal the surviving process group (pins the `and` conjunction in pipes_eof).
+    stderr_waiting = asyncio.Event()
+
+    class _BlockingStderr(FakeByteStream):
+        async def read(self, _n: int = -1) -> bytes:
+            stderr_waiting.set()
+            await asyncio.sleep(30)
+            return b""
+
+    proc = FakeProc(b'{"event": "done"}\n', returncode=0)
+    proc.stderr = _BlockingStderr(b"")
+
+    async def fake_exec(*_argv, **_kwargs):
+        return proc
+
+    signaled: list[int] = []
+
+    def fake_signal(_pid: int, sig: int) -> bool:
+        if sig == 0:
+            return signal.SIGTERM not in signaled
+        signaled.append(sig)
+        return True
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(subproc, "signal_group", fake_signal)
+
+    writer = EventLogWriter(tmp_path / "review.log", harness="test-cli", model="test-model")
+    task = asyncio.create_task(
+        communicate_jsonl(
+            ["/bin/cli"],
+            cwd=tmp_path,
+            stdin_text="p\n",
+            writer=writer,
+            on_event=lambda _e: None,
+            label="test-cli",
+        )
+    )
+    try:
+        await stderr_waiting.wait()
+        # Let stdout finish reading EOF while stderr stays blocked.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        writer.close()
+
+    assert signal.SIGTERM in signaled

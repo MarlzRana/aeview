@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from shutil import which
 
-from ..config import SandboxDomainSettings, load_settings
+from ..config import load_settings
 from ..process import run_sync
 from ..schema import Usage
 from .base import (
@@ -67,11 +67,6 @@ _SYSTEM_PROMPT = (
     "Your only output is the JSON object required by the prompt."
 )
 _SRT_BIN = "srt"
-
-
-def resolve_allowed_domains(settings: SandboxDomainSettings) -> list[str]:
-    """`only` replaces the built-in list (and extra is ignored); otherwise extra unions on."""
-    return settings.resolve(BUILTIN_ALLOWED_DOMAINS)
 
 
 def review_dirs(log_path: Path) -> tuple[Path, Path, Path, Path]:
@@ -330,7 +325,7 @@ class PiAdapter:
         ]
         payload = {
             "network": {
-                "allowedDomains": resolve_allowed_domains(pi_settings),
+                "allowedDomains": pi_settings.resolve(BUILTIN_ALLOWED_DOMAINS),
                 "deniedDomains": [],
             },
             "filesystem": {
