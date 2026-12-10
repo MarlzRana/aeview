@@ -19,6 +19,7 @@ from aeview.github import (
     open_progress,
     post_review,
     render_progress,
+    resolve_pr_state,
     resolve_pr_target,
     roster_status,
 )
@@ -28,6 +29,7 @@ from aeview.schema import (
     Location,
     MergedFinding,
     Report,
+    ReviewedPr,
     ReviewResult,
     RosterEntry,
     Severity,
@@ -449,6 +451,55 @@ def test_resolve_pr_target_closed_pr_errors(tmp_path, stub_gh, monkeypatch):
         resolve_pr_target(tmp_path, None)
 
 
+def test_resolve_pr_state_returns_target_head_and_base(tmp_path, stub_gh):
+    state = resolve_pr_state(tmp_path, "https://github.com/o/r/pull/7", needed_by="post-comments")
+    assert state == ReviewedPr(
+        target=PrTarget(number=7, url="https://github.com/o/r/pull/7", owner="o", repo="r"),
+        head_sha="deadbeefcafe",
+        base_ref="main",
+    )
+
+
+def test_resolve_pr_state_not_found_formats_url_without_hash(tmp_path, stub_gh, monkeypatch):
+    monkeypatch.setenv("AEVIEW_GH_NO_PR", "1")
+    with pytest.raises(GitHubError, match="PR https://github.com/o/r/pull/7") as info:
+        resolve_pr_state(tmp_path, "https://github.com/o/r/pull/7", needed_by="post-comments")
+    assert "#https://" not in str(info.value)
+    assert "without --post-comments" not in str(info.value)
+
+
+def test_resolve_pr_state_empty_value_formats_like_current_branch(tmp_path, stub_gh, monkeypatch):
+    # `--scope pr:` yields value="", which queries the current branch; the error message must match.
+    monkeypatch.setenv("AEVIEW_GH_NO_PR", "1")
+    with pytest.raises(GitHubError, match="an open PR for the current branch"):
+        resolve_pr_target(tmp_path, "")
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"state": "OPEN", "number": 7, "url": ""},
+        {"state": "OPEN", "url": "https://github.com/o/r/pull/7"},
+        {"state": "OPEN", "number": True, "url": "https://github.com/o/r/pull/7"},
+    ],
+)
+def test_resolve_pr_state_incomplete_record_raises(tmp_path, monkeypatch, record):
+    from aeview.process import ProcResult
+
+    monkeypatch.setattr(github, "run_sync", lambda *a, **k: ProcResult(0, json.dumps(record), ""))
+    with pytest.raises(GitHubError, match="incomplete PR record"):
+        resolve_pr_state(tmp_path, None, needed_by="post-comments")
+
+
+@pytest.mark.parametrize("payload", [[], "x", 42, None])
+def test_resolve_pr_state_non_dict_record_raises(tmp_path, monkeypatch, payload):
+    from aeview.process import ProcResult
+
+    monkeypatch.setattr(github, "run_sync", lambda *a, **k: ProcResult(0, json.dumps(payload), ""))
+    with pytest.raises(GitHubError, match="unexpected PR record"):
+        resolve_pr_state(tmp_path, None, needed_by="post-comments")
+
+
 # --- post_review ----------------------------------------------------------------------
 
 
@@ -799,3 +850,25 @@ def test_fallback_comment_also_shows_the_reviewers_table(tmp_path, stub_gh, monk
     body = json.loads(cap.read_text())["body"]
     assert "could not attach inline comments" in body
     assert "| b | codex | gpt (high) | ✅ done · 0 findings |" in body
+
+
+def test_gh_api_pins_hostname_from_recorded_pr_url(tmp_path, monkeypatch):
+    # Enterprise / non-default PR URLs must pass `--hostname <host>` to `gh api` for posting and
+    # comment cleanup so changing GH_HOST or cwd cannot target a different host.
+    from aeview.github import delete_comment
+    from aeview.process import ProcResult
+
+    seen: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        seen.append(list(args))
+        return ProcResult(0, json.dumps({"html_url": "https://ghe.example.com/o/r/pull/7#r1"}), "")
+
+    monkeypatch.setattr(github, "run_sync", fake_run)
+    target = PrTarget.from_url(7, "https://ghe.example.com/o/r/pull/7")
+    post_review(target, _report([_finding(line=2)]), "run1", _DIFF, "sha9", tmp_path)
+    assert delete_comment(target, 9001, tmp_path) is True
+    assert len(seen) == 2
+    for argv in seen:
+        idx = argv.index("--hostname")
+        assert argv[idx + 1] == "ghe.example.com"

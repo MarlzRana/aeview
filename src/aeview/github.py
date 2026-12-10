@@ -1,7 +1,8 @@
 """Post a merged Report onto a GitHub pull request as a single review.
 
-Only `aeview run --scope pr --post-comments` reaches here. We post ONE GitHub PR review per run
-(`event=COMMENT` — it never approves or requests changes, so it can never gate a merge), carrying:
+Reached from `aeview run --scope pr --post-comments` and `aeview post-comments [run-id]`. We post
+ONE GitHub PR review per run (`event=COMMENT` — it never approves or requests changes, so it can
+never gate a merge), carrying:
   - a summary body (verdict + summary + coverage + any findings that couldn't be anchored), and
   - one inline comment per finding, anchored to its file/line in the PR diff.
 
@@ -34,10 +35,19 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from .process import ProcResult, run_sync
 from .report import report_verdict_label
-from .schema import Location, MergedFinding, PrTarget, Report, ReviewResult, RosterEntry
+from .schema import (
+    Location,
+    MergedFinding,
+    PrTarget,
+    Report,
+    ReviewedPr,
+    ReviewResult,
+    RosterEntry,
+)
 
 # Each roster entry with its review result (None = not started), for the reviewers table.
 type RosterStatus = Sequence[tuple[RosterEntry, ReviewResult | None]]
@@ -64,9 +74,6 @@ _FIELD_CAP = 1500
 # `@` before a word char is a GitHub mention — a zero-width space defuses it (finding text is model
 # output from an untrusted diff, posted under the user's account; it must not ping people).
 _MENTION = re.compile(r"@(?=[A-Za-z0-9])")
-# The PR's own repo, parsed from its html_url (fork-safe: `gh api {owner}/{repo}` would resolve the
-# local fork, not the upstream the PR lives on). Falls back to gh's placeholders if unparsed.
-_PR_URL = re.compile(r"://[^/]+/([^/]+)/([^/]+)/pull/\d+")
 # A 4xx from `gh api` means the request was rejected and the review was NOT created (safe to salvage
 # via a comment). `gh` prints the status like "(HTTP 422)" on stderr; anything else is ambiguous.
 _CLIENT_REJECTION = re.compile(r"HTTP 4\d\d")
@@ -93,43 +100,65 @@ class PostResult:
     fallback_reason: str | None = None
 
 
-# --- PR target resolution -------------------------------------------------------------
+# --- PR target & live state resolution ------------------------------------------------
+
+
+def _pr_ref_label(value: str | None) -> str:
+    if not value:
+        return "an open PR for the current branch"
+    return f"PR #{value}" if value.isdigit() else f"PR {value}"
+
+
+def resolve_pr_state(
+    cwd: Path,
+    value: str | None,
+    *,
+    needed_by: str,
+    not_found_hint: str | None = None,
+) -> ReviewedPr:
+    """Resolve an open PR and its live head/base refs. `value` is a PR number, PR URL, or None for
+    the current branch's PR. Raises GitHubError if gh fails, no PR exists, or the PR isn't open."""
+    args = ["gh", "pr", "view"]
+    if value:
+        args.append(value)
+    args += ["--json", "number,state,url,headRefOid,baseRefName"]
+    res = run_sync(args, cwd=cwd, timeout=_GH_TIMEOUT_S)
+    if res.returncode != 0:
+        where = _pr_ref_label(value)
+        detail = res.stderr.strip()
+        hint = f" {not_found_hint}" if not_found_hint is not None else ""
+        raise GitHubError(
+            f"{needed_by} needs {where}, but `gh pr view` found none"
+            + (f" ({detail})" if detail else "")
+            + f".{hint}"
+        )
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise GitHubError(f"could not parse `gh pr view` output: {exc}") from exc
+    if not isinstance(data, dict):
+        raise GitHubError("`gh pr view` returned an unexpected PR record.")
+    if data.get("state") != "OPEN":
+        state = str(data.get("state", "unknown")).lower()
+        raise GitHubError(
+            f"{needed_by} only posts to an open PR, but PR #{data.get('number')} is {state}."
+        )
+    parsed = ReviewedPr.from_gh_record(data)
+    if parsed is None:
+        raise GitHubError("`gh pr view` returned an incomplete PR record (number/url).")
+    return parsed
 
 
 def resolve_pr_target(cwd: Path, value: str | None) -> PrTarget:
     """Resolve the open PR to post to. `value` is the --scope pr value (a PR number, or None for the
     current branch's PR). Raises GitHubError if gh fails, no PR exists, or the PR isn't open — the
     run must not spend a whole fan-out only to discover there's nowhere to post."""
-    args = ["gh", "pr", "view"]
-    if value:
-        args.append(value)
-    args += ["--json", "number,state,url"]
-    res = run_sync(args, cwd=cwd, timeout=_GH_TIMEOUT_S)
-    if res.returncode != 0:
-        where = f"PR #{value}" if value else "an open PR for the current branch"
-        detail = res.stderr.strip()
-        raise GitHubError(
-            f"--post-comments needs {where}, but `gh pr view` found none"
-            + (f" ({detail})" if detail else "")
-            + ". Open a PR first (e.g. `gh pr create`), or re-run without --post-comments."
-        )
-    try:
-        data = json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        raise GitHubError(f"could not parse `gh pr view` output: {exc}") from exc
-    if data.get("state") != "OPEN":
-        state = str(data.get("state", "unknown")).lower()
-        raise GitHubError(
-            f"--post-comments only posts to an open PR, but PR #{data.get('number')} is {state}."
-        )
-    number, url = data.get("number"), data.get("url")
-    if not (isinstance(number, int) and isinstance(url, str)):
-        raise GitHubError("`gh pr view` returned an incomplete PR record (number/url).")
-    # Address the PR's own repo (parsed from its url), not gh's cwd-derived {owner}/{repo}.
-    owner, repo = "{owner}", "{repo}"
-    if m := _PR_URL.search(url):
-        owner, repo = m.group(1), m.group(2)
-    return PrTarget(number=number, url=url, owner=owner, repo=repo)
+    return resolve_pr_state(
+        cwd,
+        value,
+        needed_by="--post-comments",
+        not_found_hint="Open a PR first (e.g. `gh pr create`), or re-run without --post-comments.",
+    ).target
 
 
 # --- diff line index (which lines can carry an inline comment) ------------------------
@@ -380,17 +409,28 @@ def build_review(
 # --- posting --------------------------------------------------------------------------
 
 
+def _pr_hostname(target: PrTarget) -> str | None:
+    """Extract the GitHub host from `target.url` so `gh api --hostname` targets the exact host
+    the PR lives on (even when posting from another cwd or with a different GH_HOST)."""
+    return urlsplit(target.url).hostname or None
+
+
 def _gh_api(
     method: str,
     endpoint: str,
     payload: Mapping[str, object] | None,
     cwd: Path,
+    *,
+    hostname: str | None = None,
     timeout: float = _GH_TIMEOUT_S,
 ) -> ProcResult:
     # The JSON body is encoded here (the single JSON boundary) and piped on stdin, so a comments[]
     # array (which `-f` flags can't express) and large bodies both pass cleanly. Bounded by a
     # timeout so a stalled gh can't hang the CLI after the run already produced its report.
-    args = ["gh", "api", "--method", method, *_GH_API_HEADERS, endpoint]
+    args = ["gh", "api", "--method", method, *_GH_API_HEADERS]
+    if hostname is not None:
+        args += ["--hostname", hostname]
+    args.append(endpoint)
     if payload is None:
         return run_sync(args, cwd=cwd, timeout=timeout)
     return run_sync(
@@ -418,12 +458,14 @@ def post_review(
     """Post the merged report as one PR review. `head_sha` is the commit the reviewed diff was taken
     against — comments anchor to it. On API rejection, fall back to a single top-level comment with
     every finding so nothing is lost. Raises GitHubError only if both posts fail."""
+    host = _pr_hostname(target)
     built = build_review(report, run_id, diff, head_sha, roster=roster)
     res = _gh_api(
         "POST",
         f"repos/{target.owner}/{target.repo}/pulls/{target.number}/reviews",
         built.payload,
         cwd,
+        hostname=host,
     )
     if res.returncode == 0:
         return PostResult(
@@ -453,6 +495,7 @@ def post_review(
         f"repos/{target.owner}/{target.repo}/issues/{target.number}/comments",
         {"body": body},
         cwd,
+        hostname=host,
     )
     if cres.returncode != 0:
         # Same rule as the review POST: only a definite 4xx proves the fallback wasn't created.
@@ -575,6 +618,7 @@ def _edit_comment(target: PrTarget, comment_id: int, body: str, cwd: Path) -> Pr
         _comment_endpoint(target, comment_id),
         {"body": body},
         cwd,
+        hostname=_pr_hostname(target),
         timeout=_PROGRESS_TIMEOUT_S,
     )
 
@@ -583,7 +627,13 @@ def delete_comment(target: PrTarget, comment_id: int, cwd: Path) -> bool:
     """Remove an issue comment; True once it no longer shows: deleted, already gone (404), or — if
     GitHub refuses the delete (403) — hidden as outdated instead. A transient failure is False, so
     the next run's sweep retries."""
-    res = _gh_api("DELETE", _comment_endpoint(target, comment_id), None, cwd)
+    res = _gh_api(
+        "DELETE",
+        _comment_endpoint(target, comment_id),
+        None,
+        cwd,
+        hostname=_pr_hostname(target),
+    )
     if res.returncode == 0 or _NOT_FOUND.search(res.stderr):
         return True
     return bool(_FORBIDDEN.search(res.stderr)) and _hide_as_outdated(target, comment_id, cwd)
@@ -591,7 +641,8 @@ def delete_comment(target: PrTarget, comment_id: int, cwd: Path) -> bool:
 
 def _hide_as_outdated(target: PrTarget, comment_id: int, cwd: Path) -> bool:
     # Minimizing is GraphQL-only and keyed by node id, which the REST comment carries.
-    got = _gh_api("GET", _comment_endpoint(target, comment_id), None, cwd)
+    host = _pr_hostname(target)
+    got = _gh_api("GET", _comment_endpoint(target, comment_id), None, cwd, hostname=host)
     try:
         node_id = json.loads(got.stdout).get("node_id") if got.returncode == 0 else None
     except json.JSONDecodeError, AttributeError:
@@ -599,7 +650,7 @@ def _hide_as_outdated(target: PrTarget, comment_id: int, cwd: Path) -> bool:
     if not isinstance(node_id, str):
         return False
     payload = {"query": _HIDE_AS_OUTDATED, "variables": {"id": node_id}}
-    res = _gh_api("POST", "graphql", payload, cwd)
+    res = _gh_api("POST", "graphql", payload, cwd, hostname=host)
     try:
         hidden = json.loads(res.stdout)["data"]["minimizeComment"]["minimizedComment"]
     except json.JSONDecodeError, KeyError, TypeError:
@@ -695,6 +746,7 @@ def open_progress(
         f"repos/{target.owner}/{target.repo}/issues/{target.number}/comments",
         {"body": progress.body()},
         cwd,
+        hostname=_pr_hostname(target),
     )
     if res.returncode != 0:
         detail = res.stderr.strip() or f"gh exited {res.returncode}"
