@@ -46,7 +46,8 @@ prompts:
 
 ```bash
 npx skills add MarlzRana/aeview -g -y \
-  --skill aeview aeview-install aeview-update aeview-pr aeview-loop aeview-loop-with-confirmation aeview-commits aeview-effective-pr
+  --skill aeview aeview-install aeview-update aeview-pr aeview-loop aeview-loop-post-comments \
+    aeview-loop-with-confirmation aeview-loop-with-confirmation-post-comments aeview-commits aeview-effective-pr
 ```
 
 `-g` installs for every project (the global agent dir) and `-y` skips the prompts. The skills are
