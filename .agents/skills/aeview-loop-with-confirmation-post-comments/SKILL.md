@@ -12,8 +12,14 @@ nothing else: the loop, its rules, and its summary all come from `aeview-loop-wi
 
 Raw arguments: `$ARGUMENTS`
 
-Invoke the `aeview-loop-with-confirmation` skill with these arguments plus `--post-comments` (don't
-add it twice if it's already there), and follow that skill to the end. Everything it says about
-`--post-comments` applies — the user confirms findings by replying in the PR threads (not via
-AskUserQuestion), it forces `--scope pr`, needs an open PR (creates one if missing), and rejects
-`--no-commit`.
+Read [`../aeview-loop-with-confirmation/SKILL.md`](../aeview-loop-with-confirmation/SKILL.md) from
+disk (the sibling skill directory — read the file directly rather than invoking a skill tool, which
+can't load it: it sets `disable-model-invocation`) and follow it to the end, treating its raw
+arguments as the ones above plus `--post-comments` (don't add it twice if it's already there).
+Resolve its relative links, such as `references/loop-post-comments.md`, against
+`../aeview-loop-with-confirmation/`. Everything it says about `--post-comments` applies — the user
+confirms findings by replying in the PR threads (not via AskUserQuestion), it forces `--scope pr`,
+needs an open PR (creates one if missing), and rejects `--no-commit`.
+
+If `../aeview-loop-with-confirmation/SKILL.md` doesn't exist, stop and tell the user to install the
+`aeview-loop-with-confirmation` skill alongside this one (the `aeview-install` skill installs both).
