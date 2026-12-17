@@ -235,7 +235,8 @@ Homebrew tap (deferred), PR CI, and Tier-2 smoke. Build history + per-increment 
 
 `aeview` (run a review), `aeview-install` (bootstrap CLI + skills), `aeview-update` (upgrade CLI +
 skills), `aeview-pr`, `aeview-loop`, `aeview-loop-with-confirmation`, `aeview-commits`,
-`aeview-effective-pr` — installed by users via `npx skills add MarlzRana/aeview`.
+`aeview-effective-pr`, plus the `--post-comments` shortcuts `aeview-loop-post-comments` and
+`aeview-loop-with-confirmation-post-comments` — installed by users via `npx skills add MarlzRana/aeview`.
 Plus `release` — a **maintainer-only** runbook (not for end-user install). Each has a
 `.claude/skills/<name>` symlink → `../../.agents/skills/<name>`.
 
